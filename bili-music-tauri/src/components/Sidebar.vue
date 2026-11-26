@@ -6,11 +6,12 @@ import {
   Clock,
   FolderHeart,
   RefreshCw,
-  FileText
+  FileText,
+  Lock,
 } from 'lucide-vue-next'
 import type { FavFolder } from '@/types/music'
 
-const props = defineProps<{
+defineProps<{
   currentNav: string
   favFolders?: FavFolder[]
   cachedSizeStr?: string
@@ -25,7 +26,7 @@ const emit = defineEmits<{
 <template>
   <aside class="w-56 bg-surface-subtle border-r border-surface-border flex flex-col justify-between py-4 select-none shrink-0">
     <!-- 主导航 -->
-    <div class="flex flex-col gap-6 px-3">
+    <div class="flex flex-col gap-6 px-3 overflow-y-auto">
       <!-- 推荐与浏览 -->
       <div class="flex flex-col gap-1">
         <div class="px-3 text-[11px] font-semibold text-neutral-500 uppercase tracking-wider mb-1">
@@ -101,11 +102,12 @@ const emit = defineEmits<{
             :class="currentNav === `fav-${folder.id}` ? 'bg-surface-panel text-white font-semibold' : ''"
             @click="emit('change-nav', `fav-${folder.id}`)"
           >
-            <div class="flex items-center gap-2.5 line-clamp-1">
+            <div class="flex items-center gap-2 min-w-0 pr-2">
               <FolderHeart class="w-3.5 h-3.5 text-bili-hot shrink-0" />
               <span class="truncate">{{ folder.title }}</span>
+              <Lock v-if="folder.isPrivate" class="w-3 h-3 text-neutral-500 shrink-0" title="私密收藏夹" />
             </div>
-            <span class="text-[10px] text-neutral-500 shrink-0">{{ folder.media_count }}</span>
+            <span class="text-[10px] text-neutral-500 shrink-0">{{ folder.mediaCount }}</span>
           </button>
 
           <div
@@ -118,11 +120,11 @@ const emit = defineEmits<{
       </div>
     </div>
 
-    <!-- 底部状态与日志入口 -->
+    <!-- 底部版本状态 -->
     <div class="px-3 pt-3 border-t border-surface-border flex items-center justify-between text-neutral-500 text-[11px]">
-      <span class="flex items-center gap-1.5 hover:text-neutral-400 cursor-pointer transition-colors">
+      <span class="flex items-center gap-1.5">
         <FileText class="w-3.5 h-3.5" />
-        运行状态
+        本地就绪
       </span>
       <span class="text-[10px] text-neutral-600">v0.1.0</span>
     </div>

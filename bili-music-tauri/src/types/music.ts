@@ -1,6 +1,7 @@
 /**
- * 音乐与 B 站数据模型契约
- * 沿用原Python版的分P语义，迁移中的前后端字段契约仍需逐项验证。
+ * 音乐与 B 站数据模型契约。
+ * 全量与 Rust 侧 `#[serde(rename_all = "camelCase")]` 序列化字段保持一致，
+ * 并沿用多P领域铁律：展示时长与播放 cid 一律取分P自身。
  */
 
 /** 表示一首分P曲目，时长单位为秒。 */
@@ -8,19 +9,38 @@ export interface Page {
   cid: number
   page: number
   part: string
-  duration: number // 秒
+  duration: number
 }
 
-/** 表示视频元数据，pages由详情接口补全。 */
+/** 表示视频元数据，pages 由详情接口补全。 */
 export interface Video {
   bvid: string
   aid: number
   title: string
   pic: string
-  owner_name: string
-  owner_mid: number
-  duration: number // 所有分P总秒数
+  ownerName: string
+  ownerMid: number
+  duration: number
   pages: Page[]
+}
+
+/** 表示一页搜索结果及其分页统计。 */
+export interface SearchResult {
+  videos: Video[]
+  page: number
+  totalPages: number
+  total: number
+}
+
+/** 表示后端完成音频解析与本地落盘后的播放载荷。 */
+export interface ResolvedAudio {
+  localPath: string
+  bvid: string
+  cid: number
+  qualityId: number
+  codec: string
+  bandwidth: number
+  fromCache: boolean
 }
 
 export type PlayMode = 'sequence' | 'list_loop' | 'single_loop' | 'shuffle'
@@ -41,49 +61,64 @@ export const QUALITY_OPTIONS: QualityOption[] = [
   { id: 30216, label: '64K 流畅', desc: '省流模式' },
 ]
 
-/** 保存队列项及零起始分P索引，标识包含cid。 */
+/** 保存队列项及零起始分P索引，标识包含 cid。 */
 export interface QueueItem {
-  id: string // `${video.bvid}_${page.cid}`
+  id: string
   video: Video
-  pageIndex: number // 当前分P索引 (0-based)
+  pageIndex: number
 }
 
-/** 保存最近播放分P的展示数据与毫秒时间戳。 */
+/** 保存最近播放分P的展示数据与 Unix 毫秒时间戳。 */
 export interface PlayHistoryItem {
   bvid: string
   cid: number
+  pageIndex: number
   title: string
   part: string
   artist: string
   cover: string
   duration: number
-  playedAt: number // 时间戳 (毫秒)
+  playedAt: number
 }
 
-/** 保存本地缓存列表展示所需的分P与音质信息。 */
+/** 保存本地缓存列表展示所需的分P、音质与本地路径信息。 */
 export interface CachedTrackItem {
+  fileName: string
   bvid: string
   cid: number
+  pageIndex: number
   title: string
   part: string
   artist: string
   cover: string
   duration: number
   qualityId: number
+  codec: string
+  bandwidth: number
   sizeBytes: number
   cachedAt: number
+  filePath: string
 }
 
 /** 表示账号可读取的收藏夹条目。 */
 export interface FavFolder {
   id: number
   title: string
-  media_count: number
+  mediaCount: number
+  isPrivate: boolean
 }
 
-/** 保存公开账号信息与登录标志，不包含Cookie。 */
+/** 表示收藏夹内的一页视频及翻页标记。 */
+export interface FavPage {
+  videos: Video[]
+  mediaId: number
+  mediaCount: number
+  hasMore: boolean
+}
+
+/** 保存公开账号信息与登录标志，不包含 Cookie。 */
 export interface UserInfo {
-  is_login: boolean
+  isLogin: boolean
   uname: string
   mid: number
   avatar: string

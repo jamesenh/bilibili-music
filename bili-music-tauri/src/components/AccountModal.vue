@@ -1,5 +1,5 @@
 <script setup lang="ts">
-/** 展示账号与会话保存路径，将登录和登出结果通知上层。 */
+/** 展示账号与会话保存路径，将登录和登出结果（含失败提示）通知上层。 */
 import { ref, watch } from 'vue'
 import { X, KeyRound, ShieldAlert, CheckCircle2, LogOut, Loader2, AlertCircle } from 'lucide-vue-next'
 import type { UserInfo } from '@/types/music'
@@ -31,7 +31,7 @@ watch(
   }
 )
 
-/** 提交输入的Cookie进行校验，成功后通知上层更新账号。 */
+/** 提交输入的 Cookie 进行校验，成功后通知上层更新账号。 */
 async function handleSave() {
   const raw = cookieInput.value.trim()
   if (!raw) {
@@ -46,22 +46,24 @@ async function handleSave() {
     const user = await apiSaveCookie(raw)
     emit('login-success', user)
     emit('close')
-  } catch (err: any) {
-    errorMsg.value = typeof err === 'string' ? err : (err?.message || '登录失败，请检查 Cookie')
+  } catch (err: unknown) {
+    errorMsg.value = typeof err === 'string' ? err : err instanceof Error ? err.message : '登录失败，请检查 Cookie'
   } finally {
     isSaving.value = false
   }
 }
 
-/** 请求清除本地会话，成功后通知上层退出账号。 */
+/** 请求清除本地会话；删除失败时在弹窗内如实提示而不假装已登出。 */
 async function handleLogout() {
   isSaving.value = true
+  errorMsg.value = ''
   try {
     await apiLogout()
     emit('logout-success')
     emit('close')
-  } catch (err: any) {
-    console.error('退出失败', err)
+  } catch (err: unknown) {
+    errorMsg.value =
+      typeof err === 'string' ? err : err instanceof Error ? err.message : '退出登录失败，无法删除本地凭据文件'
   } finally {
     isSaving.value = false
   }
@@ -91,7 +93,7 @@ async function handleLogout() {
       </div>
 
       <!-- 未登录状态 -->
-      <div v-if="!userInfo?.is_login" class="flex flex-col gap-3">
+      <div v-if="!userInfo?.isLogin" class="flex flex-col gap-3">
         <p class="text-xs text-neutral-400 leading-relaxed">
           粘贴从 B 站网页端复制的完整 Cookie 文本（需包含 <code class="text-neutral-300">SESSDATA</code> 与 <code class="text-neutral-300">bili_jct</code>）。保存后将自动开启高音质与个人收藏夹。
         </p>
@@ -147,6 +149,7 @@ async function handleLogout() {
               v-if="userInfo.avatar"
               :src="userInfo.avatar"
               :alt="userInfo.uname"
+              referrerpolicy="no-referrer"
               class="w-full h-full object-cover"
             />
             <span v-else class="text-bili-hot font-bold text-sm">{{ (userInfo.uname || 'U').slice(0, 1) }}</span>
@@ -158,6 +161,15 @@ async function handleLogout() {
               已登录有效 (MID: {{ userInfo.mid }})
             </span>
           </div>
+        </div>
+
+        <!-- 登出错误提示 -->
+        <div
+          v-if="errorMsg"
+          class="flex items-center gap-2 p-2.5 rounded-xl bg-red-500/10 border border-red-500/30 text-xs text-red-400"
+        >
+          <AlertCircle class="w-4 h-4 shrink-0" />
+          <span>{{ errorMsg }}</span>
         </div>
 
         <div class="flex items-start gap-2 p-2.5 rounded-xl bg-surface-hover/60 border border-surface-border text-[11px] text-neutral-400">

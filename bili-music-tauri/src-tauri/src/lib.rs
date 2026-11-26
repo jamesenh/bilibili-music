@@ -1,4 +1,4 @@
-//! 创建桌面应用依赖并注册Tauri命令，将启动接线集中在应用入口。
+//! 创建桌面应用依赖、授权本地音频asset目录并注册全部Tauri命令。
 
 pub mod api;
 pub mod cache;
@@ -6,6 +6,8 @@ pub mod client;
 pub mod commands;
 pub mod db;
 pub mod models;
+pub mod parser;
+pub mod resolver;
 pub mod session;
 
 use api::BiliApi;
@@ -13,32 +15,43 @@ use cache::AudioCache;
 use client::BiliClient;
 use commands::*;
 use db::LibraryDb;
+use resolver::AudioResolver;
+use tauri::Manager;
 
-/// 初始化依赖、启动异步预热并运行Tauri桌面事件循环。
+/// 初始化依赖、授权本地音频缓存目录给asset协议、启动预热并运行Tauri事件循环。
 ///
 /// # Panics
-/// 客户端、缓存或数据库初始化失败，或者桌面事件循环无法启动时终止进程。
+/// 客户端、缓存、数据库初始化失败或桌面事件循环无法启动时终止进程。
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let client = BiliClient::new().expect("Failed to create BiliClient");
     let api = BiliApi::new(client.clone());
     let cache = AudioCache::new().expect("Failed to initialize AudioCache");
     let db = LibraryDb::new().expect("Failed to initialize LibraryDb");
+    let resolver = AudioResolver::new(client.clone(), api.clone(), cache.clone(), db.clone());
+
+    let cache_dir = cache.get_cache_dir().to_path_buf();
+    let warmup_client = client.clone();
 
     let state = AppState {
-        client: client.clone(),
+        client,
         api,
         cache,
         db,
+        resolver,
     };
 
     tauri::Builder::default()
         .manage(state)
-        .setup(move |_app| {
-            // 在 Tauri 异步运行时启动后执行预热任务
-            let warmup_client = client;
+        .setup(move |app| {
+            // 运行时把实际音频缓存根目录授权给 asset:// 协议，确保本地音频播放不受平台路径差异影响
+            if let Err(err) = app.asset_protocol_scope().allow_directory(&cache_dir, true) {
+                eprintln!("授权本地音频缓存目录到 asset 协议失败: {err}");
+            }
+
+            // 异步触发首次主页预热；首个业务请求会自动等待本次预热结束
             tauri::async_runtime::spawn(async move {
-                let _ = warmup_client.warm_up().await;
+                let _ = warmup_client.warm_up(false).await;
             });
             Ok(())
         })
@@ -50,12 +63,17 @@ pub fn run() {
             search_videos,
             get_video_detail,
             resolve_and_cache_audio,
+            cancel_resolve_audio,
+            cache_video_pages,
             record_play_history,
             get_play_history,
             clear_play_history,
             get_search_history,
+            remove_search_history,
             clear_search_history,
             get_cached_tracks,
+            delete_cached_track,
+            clear_audio_cache,
             get_user_info,
             save_cookie,
             logout,

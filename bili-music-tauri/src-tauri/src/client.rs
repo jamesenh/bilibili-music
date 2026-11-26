@@ -1,7 +1,13 @@
-//! 管理HTTP会话、请求头和异步限速，客户端克隆共享请求间隔与登录态。
+//! 管理HTTP会话、预热等待、请求头、限速与412/429退避重试。
+//!
+//! 设计约束：
+//! - 严格遵守凭据纪律，不在日志或错误消息中暴露 `SESSDATA` 等敏感值；
+//! - 接口客户端与音频媒体客户端分离，音频CDN请求绝不附带 `Origin` 头；
+//! - 业务请求必须等待首次预热完成再发出，降低触发B站412风控的概率。
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use reqwest::header::{HeaderMap, HeaderValue, REFERER, USER_AGENT};
+use reqwest::StatusCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
@@ -9,83 +15,186 @@ use tokio::sync::Mutex;
 use crate::session::{format_cookie_header, parse_cookie_header, Session, SessionStore};
 
 /// 模拟桌面浏览器的请求标识，用于B站接口与CDN请求。
-const DEFAULT_USER_AGENT: &str =
+pub const DEFAULT_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 /// 延续防风控约束的800毫秒请求间隔，不为提速而调小。
-const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(800);
+pub const DEFAULT_MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(800);
+/// 含首次尝试在内的最大请求次数。
+pub const DEFAULT_MAX_RETRIES: usize = 3;
+/// 指数退避基础时长。
+pub const DEFAULT_BASE_BACKOFF: Duration = Duration::from_secs(1);
+/// 默认预热主页地址，用于下发匿名 `buvid3` / `b_nut`。
+pub const DEFAULT_WARMUP_URL: &str = "https://www.bilibili.com/";
 
-/// 共享会话、Cookie与请求时间的异步HTTP客户端。
+/// 客户端运行参数，生产路径使用防风控默认值，测试可注入本地地址与短退避。
+#[derive(Debug, Clone)]
+pub struct ClientConfig {
+    pub min_request_interval: Duration,
+    pub max_retries: usize,
+    pub base_backoff: Duration,
+    pub timeout: Duration,
+    pub warmup_url: String,
+}
+
+impl Default for ClientConfig {
+    /// 构造带防风控参数的默认配置。
+    fn default() -> Self {
+        Self {
+            min_request_interval: DEFAULT_MIN_REQUEST_INTERVAL,
+            max_retries: DEFAULT_MAX_RETRIES,
+            base_backoff: DEFAULT_BASE_BACKOFF,
+            timeout: Duration::from_secs(15),
+            warmup_url: DEFAULT_WARMUP_URL.to_string(),
+        }
+    }
+}
+
+/// 共享会话、Cookie、预热状态与限速器的异步HTTP客户端。
 #[derive(Clone)]
 pub struct BiliClient {
-    client: reqwest::Client,
+    api_client: reqwest::Client,
+    media_client: reqwest::Client,
     last_request_time: Arc<Mutex<Option<Instant>>>,
+    warmup_done: Arc<Mutex<bool>>,
     cookies: Arc<Mutex<Option<String>>>,
     session_store: Arc<SessionStore>,
+    config: Arc<ClientConfig>,
+}
+
+/// 判断HTTP状态码是否属于可退避重试的瞬态风控或服务端故障。
+pub fn is_retryable_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::PRECONDITION_FAILED
+            | StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::INTERNAL_SERVER_ERROR
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+    )
+}
+
+/// 按尝试序号计算指数退避时长（base * 2^attempt）。
+pub fn backoff_delay(base: Duration, attempt: usize) -> Duration {
+    let shift = attempt.min(5) as u32;
+    let factor = 1u32 << shift;
+    base.saturating_mul(factor)
 }
 
 impl BiliClient {
-    /// 创建带Referer和gzip支持的客户端，并尝试读取本地登录态。
+    /// 使用默认系统会话路径和防风控配置创建客户端。
     ///
     /// # Errors
-    /// HTTP客户端创建、请求发送、响应解析或会话存储失败时返回错误。
+    /// 会话目录不可用或HTTP客户端构建失败时返回错误。
     pub fn new() -> Result<Self> {
-        let mut default_headers = HeaderMap::new();
-        default_headers.insert(USER_AGENT, HeaderValue::from_static(DEFAULT_USER_AGENT));
-        default_headers.insert(
+        let session_store = SessionStore::new()?;
+        Self::with_store_and_config(session_store, ClientConfig::default())
+    }
+
+    /// 使用注入的会话存储和运行配置创建客户端（供测试与自定义目录使用）。
+    ///
+    /// # Errors
+    /// HTTP客户端构建失败时返回错误。
+    pub fn with_store_and_config(
+        session_store: SessionStore,
+        config: ClientConfig,
+    ) -> Result<Self> {
+        let mut api_headers = HeaderMap::new();
+        api_headers.insert(USER_AGENT, HeaderValue::from_static(DEFAULT_USER_AGENT));
+        api_headers.insert(
             REFERER,
             HeaderValue::from_static("https://www.bilibili.com/"),
         );
 
-        let client = reqwest::Client::builder()
-            .default_headers(default_headers)
+        let api_client = reqwest::Client::builder()
+            .default_headers(api_headers)
             .cookie_store(true)
             .gzip(true)
-            .timeout(Duration::from_secs(15))
+            .timeout(config.timeout)
             .build()?;
 
-        let session_store = SessionStore::new()?;
+        // 媒体流客户端只带 UA 与 Referer，不设 Origin，且禁用自动 gzip 解压避免音频流异常
+        let mut media_headers = HeaderMap::new();
+        media_headers.insert(USER_AGENT, HeaderValue::from_static(DEFAULT_USER_AGENT));
+        media_headers.insert(
+            REFERER,
+            HeaderValue::from_static("https://www.bilibili.com/"),
+        );
+
+        let media_client = reqwest::Client::builder()
+            .default_headers(media_headers)
+            .cookie_store(true)
+            .gzip(false)
+            .connect_timeout(config.timeout)
+            .build()?;
+
         let initial_cookies = session_store
             .load()
             .map(|s| format_cookie_header(&s.cookies));
 
         Ok(Self {
-            client,
+            api_client,
+            media_client,
             last_request_time: Arc::new(Mutex::new(None)),
+            warmup_done: Arc::new(Mutex::new(false)),
             cookies: Arc::new(Mutex::new(initial_cookies)),
             session_store: Arc::new(session_store),
+            config: Arc::new(config),
         })
     }
 
-    /// 限速器：严格保证请求间隔不低于 800ms，防风控 412/429
+    /// 限速器：确保两次接口请求间隔不低于配置下限（默认 800ms），防止触发 412/429。
     pub async fn rate_limit(&self) {
+        if self.config.min_request_interval.is_zero() {
+            return;
+        }
         let mut last_time = self.last_request_time.lock().await;
         if let Some(t) = *last_time {
             let elapsed = t.elapsed();
-            if elapsed < MIN_REQUEST_INTERVAL {
-                tokio::time::sleep(MIN_REQUEST_INTERVAL - elapsed).await;
+            if elapsed < self.config.min_request_interval {
+                tokio::time::sleep(self.config.min_request_interval - elapsed).await;
             }
         }
         *last_time = Some(Instant::now());
     }
 
-    /// 主页预热：下发 buvid3 与 session 初始化
+    /// 执行主页预热，下发匿名 `buvid3` / `b_nut`；`force=false` 时并发调用会共享等待同一轮预热。
     ///
     /// # Errors
-    /// HTTP客户端创建、请求发送、响应解析或会话存储失败时返回错误。
-    pub async fn warm_up(&self) -> Result<()> {
+    /// 预热网络请求失败时返回错误；但首次预热仍会放行后续业务尝试，避免永久阻塞。
+    pub async fn warm_up(&self, force: bool) -> Result<()> {
+        let mut done = self.warmup_done.lock().await;
+        if *done && !force {
+            return Ok(());
+        }
+
         self.rate_limit().await;
-        let _ = self.client.get("https://www.bilibili.com/").send().await?;
-        Ok(())
+        let result = self.api_client.get(&self.config.warmup_url).send().await;
+        // 即使预热失败也先标记已尝试，避免后续业务请求无限阻塞在预热锁上；
+        // 若业务遇到 412/429，会通过 force=true 再次预热。
+        *done = true;
+
+        match result {
+            Ok(resp) => {
+                // 丢弃正文仅确保连接与Set-Cookie处理完毕
+                let _ = resp.bytes().await;
+                Ok(())
+            }
+            Err(e) => Err(anyhow!("会话预热失败: {e}")),
+        }
     }
 
-    /// 保存凭据：同时更新内存与磁盘 session.json
+    /// 业务请求前的预热栅栏：确保首个接口请求发出前已完成首次预热尝试。
+    async fn ensure_warmed_up(&self) {
+        let _ = self.warm_up(false).await;
+    }
+
+    /// 保存凭据：先落盘校验成功后再更新内存Cookie，避免内存与磁盘状态分裂。
     ///
     /// # Errors
-    /// HTTP客户端创建、请求发送、响应解析或会话存储失败时返回错误。
+    /// Cookie中缺少 `SESSDATA` 或磁盘写入失败时返回错误。
     pub async fn set_cookie(&self, cookie_str: String, uname: String, mid: i64) -> Result<()> {
         let cookie_map = parse_cookie_header(&cookie_str);
-        let header_str = format_cookie_header(&cookie_map);
-
         let session = Session {
             cookies: cookie_map,
             uname,
@@ -94,7 +203,14 @@ impl BiliClient {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs_f64())
                 .unwrap_or(0.0),
-        };
+        }
+        .normalized();
+
+        if !session.is_usable() {
+            return Err(anyhow!("Cookie 中缺少有效的 SESSDATA 凭据"));
+        }
+
+        let header_str = format_cookie_header(&session.cookies);
         self.session_store.save(&session)?;
 
         let mut c = self.cookies.lock().await;
@@ -102,50 +218,281 @@ impl BiliClient {
         Ok(())
     }
 
-    /// 清理凭据：同时清理内存与磁盘 session.json
+    /// 清理凭据：优先删除磁盘 `session.json`，若删除失败则如实报错不假装登出成功。
     ///
     /// # Errors
-    /// HTTP客户端创建、请求发送、响应解析或会话存储失败时返回错误。
+    /// 磁盘会话文件因占用或权限不足无法删除时返回错误。
     pub async fn clear_cookie(&self) -> Result<()> {
-        let _ = self.session_store.clear();
+        self.session_store.clear()?;
         let mut c = self.cookies.lock().await;
         *c = None;
         Ok(())
     }
 
-    /// 获取会话文件存储路径
+    /// 获取会话文件完整路径，供前端明示凭据存储位置。
     pub fn session_file_path(&self) -> String {
         self.session_store.file_path().to_string_lossy().to_string()
     }
 
-    /// 当前内存中是否挂载了凭据
+    /// 当前内存中是否挂载了登录凭据。
     pub async fn has_cookie(&self) -> bool {
         let c = self.cookies.lock().await;
         c.is_some()
     }
 
-    /// 发起带限速和防盗链的 GET 请求
+    /// 返回当前已挂载的Cookie头副本（仅内部构造请求使用，禁止记录日志）。
+    async fn current_cookie_header(&self) -> Option<String> {
+        self.cookies.lock().await.clone()
+    }
+
+    /// 发起带预热等待、限速和412/429/5xx指数退避重试的JSON GET请求。
     ///
     /// # Errors
-    /// HTTP客户端创建、请求发送、响应解析或会话存储失败时返回错误。
+    /// 不可重试HTTP错误（如403/404）、重试耗尽或响应JSON反序列化失败时返回错误。
     pub async fn get_json<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<T> {
-        self.rate_limit().await;
+        self.ensure_warmed_up().await;
 
-        let mut req = self.client.get(url);
-        {
-            let c = self.cookies.lock().await;
-            if let Some(ref cookie) = *c {
+        let max_attempts = self.config.max_retries.max(1);
+        let mut last_err: Option<anyhow::Error> = None;
+
+        for attempt in 0..max_attempts {
+            self.rate_limit().await;
+
+            let mut req = self.api_client.get(url);
+            if let Some(cookie) = self.current_cookie_header().await {
                 req = req.header("Cookie", cookie);
+            }
+
+            match req.send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status.is_success() {
+                        let data = resp
+                            .json::<T>()
+                            .await
+                            .map_err(|e| anyhow!("解析接口 JSON 响应失败: {e}"))?;
+                        return Ok(data);
+                    }
+
+                    if !is_retryable_status(status) {
+                        return Err(anyhow!("接口请求被拒绝 (HTTP {})", status.as_u16()));
+                    }
+
+                    last_err = Some(anyhow!("接口返回可重试状态码 (HTTP {})", status.as_u16()));
+                    if attempt + 1 < max_attempts {
+                        // 命中412/429风控时先强制重跑主页预热刷新匿名Cookie
+                        if matches!(
+                            status,
+                            StatusCode::PRECONDITION_FAILED | StatusCode::TOO_MANY_REQUESTS
+                        ) {
+                            let _ = self.warm_up(true).await;
+                        }
+                        tokio::time::sleep(backoff_delay(self.config.base_backoff, attempt)).await;
+                    }
+                }
+                Err(e) => {
+                    last_err = Some(anyhow!("网络请求异常: {e}"));
+                    if attempt + 1 < max_attempts {
+                        tokio::time::sleep(backoff_delay(self.config.base_backoff, attempt)).await;
+                    }
+                }
             }
         }
 
-        let resp = req.send().await?.error_for_status()?;
-        let data = resp.json::<T>().await?;
-        Ok(data)
+        Err(last_err.unwrap_or_else(|| anyhow!("请求失败，已达到最大重试次数")))
     }
 
-    /// 借用底层客户端；调用方需自行遵守共享限速约束。
-    pub fn raw_client(&self) -> &reqwest::Client {
-        &self.client
+    /// 发起音频CDN流式下载请求，附带防盗链 `Referer` 且不附带 `Origin`，支持412/429/5xx退避重试。
+    ///
+    /// # Errors
+    /// 不可重试状态码（如403签名过期）或重试耗尽时返回错误。
+    pub async fn open_media_stream(&self, url: &str) -> Result<reqwest::Response> {
+        let max_attempts = self.config.max_retries.max(1);
+        let mut last_err: Option<anyhow::Error> = None;
+
+        for attempt in 0..max_attempts {
+            let mut req = self.media_client.get(url);
+            if let Some(cookie) = self.current_cookie_header().await {
+                req = req.header("Cookie", cookie);
+            }
+
+            match req.send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status.is_success() {
+                        return Ok(resp);
+                    }
+                    if !is_retryable_status(status) {
+                        return Err(anyhow!("音频 CDN 拒绝访问 (HTTP {})", status.as_u16()));
+                    }
+                    last_err = Some(anyhow!("音频 CDN 暂不可用 (HTTP {})", status.as_u16()));
+                    if attempt + 1 < max_attempts {
+                        tokio::time::sleep(backoff_delay(self.config.base_backoff, attempt)).await;
+                    }
+                }
+                Err(e) => {
+                    last_err = Some(anyhow!("音频流连接失败: {e}"));
+                    if attempt + 1 < max_attempts {
+                        tokio::time::sleep(backoff_delay(self.config.base_backoff, attempt)).await;
+                    }
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| anyhow!("音频下载失败，已达到最大重试次数")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! 使用本地回环Mock HTTP服务验证预热等待、412重试、403不重试和Referer防盗链头。
+
+    use serde_json::Value;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::{BiliClient, ClientConfig};
+    use crate::session::SessionStore;
+
+    /// 生成位于系统临时目录下的唯一测试会话路径，避免触碰用户真实目录。
+    fn temp_session_path(label: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir()
+            .join(format!(
+                "bilimusic_client_test_{label}_{}_{nanos}",
+                std::process::id()
+            ))
+            .join("session.json")
+    }
+
+    /// 业务请求必须等待首次预热完成，且遇到412时触发二次预热并退避重试成功。
+    #[tokio::test]
+    async fn waits_for_warmup_and_retries_on_412() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let warmup_hits = Arc::new(AtomicUsize::new(0));
+        let api_hits = Arc::new(AtomicUsize::new(0));
+        let wh = warmup_hits.clone();
+        let ah = api_hits.clone();
+
+        let server = tokio::spawn(async move {
+            // 预期：1次首次预热 + 1次412 + 1次重预热 + 1次成功 = 4个请求
+            for _ in 0..4 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = socket.read(&mut buf).await.unwrap();
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req_text.lines().next().unwrap_or("");
+
+                let response = if first_line.starts_with("GET /warmup ") {
+                    wh.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    "HTTP/1.1 200 OK\r\nSet-Cookie: buvid3=mockbuvid; Path=/\r\nContent-Length: 2\r\n\r\nok"
+                } else if first_line.starts_with("GET /api ") {
+                    // 业务请求到达时首次预热必须已经完成
+                    assert!(
+                        wh.load(Ordering::SeqCst) >= 1,
+                        "首次预热尚未完成即发出业务请求"
+                    );
+                    assert!(req_text
+                        .to_lowercase()
+                        .contains("referer: https://www.bilibili.com/"));
+                    let hit = ah.fetch_add(1, Ordering::SeqCst);
+                    if hit == 0 {
+                        "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\n\r\n"
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n{\"code\":0}"
+                    }
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
+                };
+
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+            }
+        });
+
+        let session_path = temp_session_path("retry412");
+        let store = SessionStore::with_path(session_path.clone());
+        let client = BiliClient::with_store_and_config(
+            store,
+            ClientConfig {
+                min_request_interval: Duration::from_millis(0),
+                max_retries: 3,
+                base_backoff: Duration::from_millis(10),
+                timeout: Duration::from_secs(5),
+                warmup_url: format!("http://{addr}/warmup"),
+            },
+        )
+        .unwrap();
+
+        let val: Value = client
+            .get_json(&format!("http://{addr}/api"))
+            .await
+            .unwrap();
+        assert_eq!(val["code"], 0);
+        assert_eq!(warmup_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(api_hits.load(Ordering::SeqCst), 2);
+
+        server.await.unwrap();
+        if let Some(parent) = session_path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+
+    /// 不可重试状态码（403）必须立刻失败，不得白耗重试次数，且媒体流不带Origin头。
+    #[tokio::test]
+    async fn does_not_retry_403_and_media_omits_origin() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let media_hits = Arc::new(AtomicUsize::new(0));
+        let mh = media_hits.clone();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = socket.read(&mut buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+            mh.fetch_add(1, Ordering::SeqCst);
+            assert!(req_text.contains("referer: https://www.bilibili.com/"));
+            assert!(!req_text.contains("\r\norigin:"));
+            socket
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            socket.shutdown().await.unwrap();
+        });
+
+        let session_path = temp_session_path("no403");
+        let client = BiliClient::with_store_and_config(
+            SessionStore::with_path(session_path.clone()),
+            ClientConfig {
+                min_request_interval: Duration::from_millis(0),
+                max_retries: 3,
+                base_backoff: Duration::from_millis(5),
+                timeout: Duration::from_secs(5),
+                warmup_url: format!("http://{addr}/warmup"),
+            },
+        )
+        .unwrap();
+
+        let err = client
+            .open_media_stream(&format!("http://{addr}/audio.m4s"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("403"));
+        assert_eq!(media_hits.load(Ordering::SeqCst), 1);
+
+        server.await.unwrap();
+        if let Some(parent) = session_path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
     }
 }

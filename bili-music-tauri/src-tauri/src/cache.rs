@@ -1,112 +1,530 @@
-//! 管理本地音频缓存，以包含cid的路径隔离分P并先写临时文件再重命名。
+//! 管理本地音频缓存：按 `(bvid, cid, quality_id, codec)` 隔离文件、并发单飞、
+//! 零字节校验与失败/取消自动清理 `.part` 临时文件。
+//!
+//! 缓存键与Python版 `core/cache.py` 保持SHA-1字节级同构，使同一设备上的本地音频文件
+//! 可以直接复用且绝不会在多P合集或不同编码间串歌。
 
 use anyhow::{anyhow, Result};
 use futures_util::StreamExt;
-use reqwest::header::{HeaderMap, HeaderValue, REFERER, USER_AGENT};
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use tokio::fs::{self, File};
 use tokio::io::AsyncWriteExt;
+use tokio::sync::Mutex;
 
-/// 模拟桌面浏览器的请求标识，用于B站接口与CDN请求。
-const DEFAULT_USER_AGENT: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+use crate::client::BiliClient;
+use crate::models::{cache_file_name, is_plain_file_name, KNOWN_QUALITIES};
 
-/// 保存缓存根目录并执行音频文件的本地查找与下载。
+/// 进程内唯一临时文件序号，防止并发或异常残留导致临时文件名冲突。
+static PART_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// 临时 `.part` 文件的RAII清理守卫。
+///
+/// 无论是流式下载报错还是上层取消切歌导致Future被drop，只要未调用 `disarm`，
+/// 离开作用域时都会自动清理半截 `.part` 文件。
+struct TempPartGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempPartGuard {
+    /// 创建一个已武装的临时文件守卫。
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    /// 在文件原子落盘成功后解除自动删除。
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempPartGuard {
+    /// 未解除时同步删除临时文件，保证异常或取消不留垃圾。
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// 音频缓存管理器，维护根目录与按文件名粒度的并发下载互斥锁。
+#[derive(Clone)]
 pub struct AudioCache {
     cache_dir: PathBuf,
+    in_flight: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
 }
 
 impl AudioCache {
-    /// 定位并创建系统缓存目录，目录不可用时返回错误。
+    /// 定位并创建平台默认音频缓存目录（Windows与Python版同为 `%LOCALAPPDATA%\BiliMusic\Cache`）。
     ///
     /// # Errors
-    /// 系统缓存目录不可用、HTTP下载失败或文件创建、写入、重命名失败时返回错误。
+    /// 系统缓存目录不可用或创建目录失败时返回错误。
     pub fn new() -> Result<Self> {
         let base_dir = dirs::cache_dir()
-            .or_else(|| dirs::data_local_dir())
+            .or_else(dirs::data_local_dir)
             .ok_or_else(|| anyhow!("无法获取系统本地缓存目录"))?;
 
+        #[cfg(target_os = "windows")]
         let cache_dir = base_dir.join("BiliMusic").join("Cache");
+        #[cfg(not(target_os = "windows"))]
+        let cache_dir = base_dir.join("BiliMusic");
+
+        Self::with_dir(cache_dir)
+    }
+
+    /// 使用指定目录构造音频缓存（供测试注入沙箱目录，不触碰真实缓存）。
+    ///
+    /// # Errors
+    /// 无法创建目标目录时返回错误。
+    pub fn with_dir(cache_dir: PathBuf) -> Result<Self> {
         if !cache_dir.exists() {
             std::fs::create_dir_all(&cache_dir)?;
         }
-
-        Ok(Self { cache_dir })
+        Ok(Self {
+            cache_dir,
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
+        })
     }
 
-    /// 按视频、分P和音质构造缓存路径，避免不同cid串歌。
-    pub fn get_cache_path(&self, bvid: &str, cid: i64, quality_id: i32) -> PathBuf {
-        let file_name = format!("{}_{}_{}.m4a", bvid, cid, quality_id);
-        self.cache_dir.join(file_name)
+    /// 返回缓存根目录，用于向Tauri资产协议动态授权或对外展示。
+    pub fn get_cache_dir(&self) -> &Path {
+        &self.cache_dir
     }
 
-    /// 检查指定分P与音质是否已在本地完整缓存
-    pub fn is_cached(&self, bvid: &str, cid: i64, quality_id: i32) -> bool {
-        let path = self.get_cache_path(bvid, cid, quality_id);
-        path.exists() && path.metadata().map(|m| m.len() > 1024).unwrap_or(false)
+    /// 按 `(bvid, cid, quality_id, codec)` 计算标准缓存文件名。
+    pub fn file_name_for(&self, bvid: &str, cid: i64, quality_id: i32, codec: &str) -> String {
+        cache_file_name(bvid, cid, quality_id, codec)
     }
 
-    /// 下载音频流并原子写入本地缓存文件
+    /// 按 `(bvid, cid, quality_id, codec)` 计算完整缓存文件路径。
+    pub fn path_for(&self, bvid: &str, cid: i64, quality_id: i32, codec: &str) -> PathBuf {
+        self.cache_dir
+            .join(self.file_name_for(bvid, cid, quality_id, codec))
+    }
+
+    /// 计算初版迁移遗留的可读命名路径（仅作只读兜底命中，不用于新写入）。
+    fn legacy_path_for(&self, bvid: &str, cid: i64, quality_id: i32) -> PathBuf {
+        self.cache_dir
+            .join(format!("{bvid}_{cid}_{quality_id}.m4a"))
+    }
+
+    /// 检查指定 `(bvid, cid, quality_id, codec)` 是否已完整落盘（存在且字节数大于0）。
+    pub fn lookup(&self, bvid: &str, cid: i64, quality_id: i32, codec: &str) -> Option<PathBuf> {
+        let primary = self.path_for(bvid, cid, quality_id, codec);
+        if is_non_empty_file(&primary) {
+            return Some(primary);
+        }
+        let legacy = self.legacy_path_for(bvid, cid, quality_id);
+        if is_non_empty_file(&legacy) {
+            return Some(legacy);
+        }
+        None
+    }
+
+    /// 按常见档位盲查本地缓存：指定档位优先试对应档位，未指定则从高到低试三档常规音质。
+    pub fn blind_lookup(
+        &self,
+        bvid: &str,
+        cid: i64,
+        preferred_quality: Option<i32>,
+    ) -> Option<(i32, String, PathBuf)> {
+        if let Some(qid) = preferred_quality {
+            // 常规三档编码为 mp4a.40.2，先盲查该组合与空codec旧键
+            for codec in ["mp4a.40.2", ""] {
+                if let Some(path) = self.lookup(bvid, cid, qid, codec) {
+                    return Some((qid, codec.to_string(), path));
+                }
+            }
+            return None;
+        }
+
+        for &(qid, codec) in KNOWN_QUALITIES {
+            if let Some(path) = self.lookup(bvid, cid, qid, codec) {
+                return Some((qid, codec.to_string(), path));
+            }
+        }
+        None
+    }
+
+    /// 按纯文件名解析完整路径并确认文件非空，拒绝任何带目录分隔符或上跳的路径。
+    pub fn resolve_existing_file(&self, file_name: &str) -> Option<PathBuf> {
+        if !is_plain_file_name(file_name) {
+            return None;
+        }
+        let path = self.cache_dir.join(file_name);
+        if is_non_empty_file(&path) {
+            Some(path)
+        } else {
+            None
+        }
+    }
+
+    /// 取得单个缓存键对应的异步锁，避免并发下载同一首曲目互相踩踏 `.part` 或目标文件。
+    async fn lock_for_key(&self, file_name: &str) -> Arc<Mutex<()>> {
+        let mut map = self.in_flight.lock().await;
+        map.entry(file_name.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    /// 流式下载音频并原子写入本地缓存，支持主地址与备用CDN地址依次回退。
     ///
     /// # Errors
-    /// 系统缓存目录不可用、HTTP下载失败或文件创建、写入、重命名失败时返回错误。
+    /// 所有候选地址均下载失败、收到0字节响应或本地写入/重命名失败时返回错误，
+    /// 失败与取消时均确保清理 `.part` 临时文件。
     pub async fn download_and_cache(
         &self,
-        url: &str,
+        client: &BiliClient,
+        urls: &[String],
         bvid: &str,
         cid: i64,
         quality_id: i32,
+        codec: &str,
     ) -> Result<PathBuf> {
-        let final_path = self.get_cache_path(bvid, cid, quality_id);
-        if final_path.exists() {
+        if urls.is_empty() {
+            return Err(anyhow!("未提供可用的音频下载地址"));
+        }
+
+        let file_name = self.file_name_for(bvid, cid, quality_id, codec);
+        let final_path = self.cache_dir.join(&file_name);
+
+        // 先做无锁快判，已存在且非空直接返回
+        if is_non_empty_file(&final_path) {
             return Ok(final_path);
         }
 
-        let part_path = final_path.with_extension("m4a.part");
+        // 同键单飞锁：第二个并发下载者会在此等待，拿到锁后再次检查即可直接复用成品
+        let key_lock = self.lock_for_key(&file_name).await;
+        let _guard = key_lock.lock().await;
 
-        // 构造专门针对 B 站音频 CDN 的请求头 (摘掉 Origin, 保留 Referer)
-        let mut headers = HeaderMap::new();
-        headers.insert(USER_AGENT, HeaderValue::from_static(DEFAULT_USER_AGENT));
-        headers.insert(
-            REFERER,
-            HeaderValue::from_static("https://www.bilibili.com/"),
-        );
+        if is_non_empty_file(&final_path) {
+            return Ok(final_path);
+        }
 
-        let client = reqwest::Client::builder()
-            .default_headers(headers)
-            .build()?;
+        fs::create_dir_all(&self.cache_dir).await?;
 
-        let resp = client.get(url).send().await?.error_for_status()?;
-
-        // 打开 .part 文件原子写入
-        let mut file = File::create(&part_path).await?;
-        let mut stream = resp.bytes_stream();
-
-        while let Some(chunk_res) = stream.next().await {
-            match chunk_res {
-                Ok(chunk) => {
-                    file.write_all(&chunk).await?;
-                }
+        let mut last_err: Option<anyhow::Error> = None;
+        for url in urls {
+            if url.trim().is_empty() {
+                continue;
+            }
+            match self.download_single_url(client, url, &final_path).await {
+                Ok(()) => return Ok(final_path),
                 Err(e) => {
-                    // 出错时清理半截 .part 文件
-                    drop(file);
-                    let _ = fs::remove_file(&part_path).await;
-                    return Err(anyhow!("流式下载中断: {}", e));
+                    last_err = Some(e);
                 }
             }
         }
 
-        file.flush().await?;
-        drop(file);
-
-        // 原子重命名为目标文件
-        fs::rename(&part_path, &final_path).await?;
-
-        Ok(final_path)
+        Err(last_err.unwrap_or_else(|| anyhow!("所有音频下载地址均失败")))
     }
 
-    /// 返回缓存根目录，供上层展示或读取目录信息。
-    pub fn get_cache_dir(&self) -> &PathBuf {
-        &self.cache_dir
+    /// 从单个CDN地址流式写入唯一 `.part` 文件并原子替换为目标文件。
+    async fn download_single_url(
+        &self,
+        client: &BiliClient,
+        url: &str,
+        final_path: &Path,
+    ) -> Result<()> {
+        let resp = client.open_media_stream(url).await?;
+
+        let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
+        let base_name = final_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("audio.m4a");
+        let part_path = final_path.with_file_name(format!("{base_name}.{seq}.part"));
+        let mut part_guard = TempPartGuard::new(part_path.clone());
+
+        let mut file = File::create(&part_path).await?;
+        let mut stream = resp.bytes_stream();
+        let mut bytes_written: u64 = 0;
+
+        while let Some(chunk_res) = stream.next().await {
+            let chunk = chunk_res.map_err(|e| anyhow!("流式下载中断: {e}"))?;
+            if !chunk.is_empty() {
+                file.write_all(&chunk).await?;
+                bytes_written += chunk.len() as u64;
+            }
+        }
+
+        file.flush().await?;
+        file.sync_all().await?;
+        drop(file);
+
+        // CDN签名过期时偶发200空响应，落盘0字节会导致后续永久播不出声
+        if bytes_written == 0 {
+            return Err(anyhow!("下载得到 0 字节，音源可能已失效"));
+        }
+
+        replace_file_async(&part_path, final_path).await?;
+        part_guard.disarm();
+        Ok(())
+    }
+
+    /// 删除单条已缓存音频文件（仅接受纯文件名，防止路径穿越）。
+    ///
+    /// # Errors
+    /// 文件名非法，或文件被播放器占用/权限不足无法删除时返回错误。
+    pub fn remove_file(&self, file_name: &str) -> Result<bool> {
+        if !is_plain_file_name(file_name) {
+            return Err(anyhow!("非法的缓存文件名"));
+        }
+        let path = self.cache_dir.join(file_name);
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(anyhow!("无法删除缓存文件（可能正在播放）: {e}")),
+        }
+    }
+
+    /// 列出缓存目录中当前存在的全部非空 `.m4a` 文件名，用于索引对账。
+    pub fn list_audio_file_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        let Ok(entries) = std::fs::read_dir(&self.cache_dir) else {
+            return names;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("m4a") && is_non_empty_file(&path)
+            {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    names.push(name.to_string());
+                }
+            }
+        }
+        names
+    }
+
+    /// 清空缓存目录中可删除的 `.m4a` 与残留 `.part` 文件，返回成功删除的音频数。
+    pub fn clear_all(&self) -> usize {
+        let mut removed = 0usize;
+        let Ok(entries) = std::fs::read_dir(&self.cache_dir) else {
+            return 0;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let ext = path.extension().and_then(|e| e.to_str());
+            if ext == Some("m4a") {
+                if std::fs::remove_file(&path).is_ok() {
+                    removed += 1;
+                }
+            } else if ext == Some("part") {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+        removed
+    }
+}
+
+/// 确认路径指向普通文件且大小大于0。
+fn is_non_empty_file(path: &Path) -> bool {
+    path.metadata()
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false)
+}
+
+/// 异步原子替换目标文件，兼容Windows上目标已存在的情况。
+async fn replace_file_async(src: &Path, dst: &Path) -> std::io::Result<()> {
+    match fs::rename(src, dst).await {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            if dst.exists() {
+                fs::remove_file(dst).await?;
+            }
+            fs::rename(src, dst).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! 使用沙箱目录与本地回环HTTP服务验证并发单飞、零字节拒绝、备用地址回退与清理。
+
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::AudioCache;
+    use crate::client::{BiliClient, ClientConfig};
+    use crate::session::SessionStore;
+
+    /// 创建测试专用沙箱根目录。
+    fn sandbox_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "bilimusic_cache_test_{label}_{}_{nanos}",
+            std::process::id()
+        ))
+    }
+
+    /// 构造指向本地沙箱且无延迟的测试客户端。
+    fn test_client(root: &Path) -> BiliClient {
+        BiliClient::with_store_and_config(
+            SessionStore::with_path(root.join("session.json")),
+            ClientConfig {
+                min_request_interval: Duration::from_millis(0),
+                max_retries: 1,
+                base_backoff: Duration::from_millis(1),
+                timeout: Duration::from_secs(5),
+                warmup_url: "http://127.0.0.1:1/unused".into(),
+            },
+        )
+        .unwrap()
+    }
+
+    /// 并发下载同一首曲目必须串行单飞，只发起一次HTTP请求且文件完整。
+    #[tokio::test]
+    async fn deduplicates_concurrent_downloads_for_same_key() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await.unwrap();
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let body = vec![0xABu8; 2048];
+            let header = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+            socket.write_all(header.as_bytes()).await.unwrap();
+            socket.write_all(&body).await.unwrap();
+            socket.shutdown().await.unwrap();
+        });
+
+        let root = sandbox_dir("concurrent");
+        let cache = AudioCache::with_dir(root.join("cache")).unwrap();
+        let client = test_client(&root);
+        let urls = vec![format!("http://{addr}/track.m4s")];
+
+        let (r1, r2) = tokio::join!(
+            cache.download_and_cache(&client, &urls, "BV1dup", 101, 30280, "mp4a.40.2"),
+            cache.download_and_cache(&client, &urls, "BV1dup", 101, 30280, "mp4a.40.2"),
+        );
+
+        let p1 = r1.unwrap();
+        let p2 = r2.unwrap();
+        assert_eq!(p1, p2);
+        assert_eq!(std::fs::metadata(&p1).unwrap().len(), 2048);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 收到0字节响应时必须报错、不落盘且不留.part临时文件。
+    #[tokio::test]
+    async fn rejects_zero_byte_response_and_cleans_part() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await.unwrap();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            socket.shutdown().await.unwrap();
+        });
+
+        let root = sandbox_dir("zero");
+        let cache = AudioCache::with_dir(root.join("cache")).unwrap();
+        let client = test_client(&root);
+        let urls = vec![format!("http://{addr}/empty.m4s")];
+
+        let err = cache
+            .download_and_cache(&client, &urls, "BV1zero", 202, 30280, "mp4a.40.2")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("0 字节"));
+        assert!(cache.lookup("BV1zero", 202, 30280, "mp4a.40.2").is_none());
+        assert!(cache.list_audio_file_names().is_empty());
+
+        // 确认目录下无残留 .part
+        let leftover_parts: Vec<_> = std::fs::read_dir(cache.get_cache_dir())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("part"))
+            .collect();
+        assert!(leftover_parts.is_empty());
+
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 主地址返回403时必须自动尝试备用地址并成功落盘，同时验证盲查按高到低命中。
+    #[tokio::test]
+    async fn falls_back_to_backup_url_and_blind_lookup_prefers_highest() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let n = socket.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /primary ") {
+                    socket
+                        .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                        .await
+                        .unwrap();
+                } else {
+                    socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nM4AD")
+                        .await
+                        .unwrap();
+                }
+                socket.shutdown().await.unwrap();
+            }
+        });
+
+        let root = sandbox_dir("backup");
+        let cache = AudioCache::with_dir(root.join("cache")).unwrap();
+        let client = test_client(&root);
+        let urls = vec![
+            format!("http://{addr}/primary"),
+            format!("http://{addr}/backup"),
+        ];
+
+        let saved = cache
+            .download_and_cache(&client, &urls, "BV1bak", 303, 30232, "mp4a.40.2")
+            .await
+            .unwrap();
+        assert!(saved.exists());
+
+        // 再放一个更高音质 30280 的文件，验证自动盲查优先命中高音质且不同codec隔离
+        let high_path = cache.path_for("BV1bak", 303, 30280, "mp4a.40.2");
+        std::fs::write(&high_path, b"HIGH").unwrap();
+        let (qid, codec, hit_path) = cache.blind_lookup("BV1bak", 303, None).unwrap();
+        assert_eq!(qid, 30280);
+        assert_eq!(codec, "mp4a.40.2");
+        assert_eq!(hit_path, high_path);
+
+        // 删除非法路径穿越必须报错
+        assert!(cache.remove_file("../escape.m4a").is_err());
+
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /** 展示播放队列与行操作，复用共享播放状态。 */
-import { X, Trash2, Music2, Play } from 'lucide-vue-next'
+import { X, Trash2, Music2 } from 'lucide-vue-next'
 import { usePlayerStore } from '@/stores/player'
 import { formatDuration } from '@/utils/format'
 import type { QueueItem } from '@/types/music'
@@ -10,7 +10,7 @@ const player = usePlayerStore()
 /** 选择队列中的曲目并交给播放仓库开始播放。 */
 function playItem(item: QueueItem, index: number) {
   player.currentIndex = index
-  player.playVideo(item.video, item.pageIndex)
+  void player.playVideo(item.video, item.pageIndex)
 }
 
 /** 阻止行点击冒泡并从队列移除指定位置。 */
@@ -21,7 +21,7 @@ function removeItem(e: Event, index: number) {
     if (player.queue.length > 0) {
       const nextIdx = index % player.queue.length
       const nextItem = player.queue[nextIdx]
-      player.playVideo(nextItem.video, nextItem.pageIndex)
+      void player.playVideo(nextItem.video, nextItem.pageIndex)
     } else {
       player.clearQueue()
     }
@@ -78,7 +78,6 @@ function removeItem(e: Event, index: number) {
         @click="playItem(item, index)"
       >
         <div class="flex items-center gap-2.5 min-w-0 pr-2">
-          <!-- 序号或播放指示 -->
           <span class="w-4 text-[11px] font-mono text-neutral-500 shrink-0">
             {{ (index + 1).toString().padStart(2, '0') }}
           </span>
@@ -87,14 +86,14 @@ function removeItem(e: Event, index: number) {
               {{ item.video.pages[item.pageIndex]?.part || item.video.title }}
             </span>
             <span class="text-[10px] text-neutral-500 truncate">
-              {{ item.video.owner_name }}
+              {{ item.video.ownerName }}
             </span>
           </div>
         </div>
 
         <div class="flex items-center gap-2 shrink-0">
           <span class="text-[11px] font-mono text-neutral-500 group-hover:hidden">
-            {{ formatDuration(item.video.pages[item.pageIndex]?.duration || 0) }}
+            {{ formatDuration(item.video.pages[item.pageIndex]?.duration || item.video.duration || 0) }}
           </span>
           <button
             class="hidden group-hover:block text-neutral-500 hover:text-neutral-300 p-1"

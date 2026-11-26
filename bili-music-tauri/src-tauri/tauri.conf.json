@@ -12,6 +12,7 @@
   "app": {
     "windows": [
       {
+        "label": "main",
         "title": "BiliMusic",
         "width": 1100,
         "height": 720,
@@ -24,7 +25,14 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": null,
+      "assetProtocol": {
+        "enable": true,
+        "scope": [
+          "$CACHE/BiliMusic/**",
+          "$LOCALDATA/BiliMusic/**"
+        ]
+      }
     }
   },
   "bundle": {

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-/** 展示搜索历史与窗口控制，桌面操作统一走桥接层。 */
+/** 展示持久化搜索历史下拉与无边框桌面窗口控制，桌面操作统一走桥接层。 */
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import {
   Search,
@@ -8,70 +8,70 @@ import {
   Minus,
   Square,
   Copy,
-  Sparkles,
   User,
   Music2,
-  Trash2
+  Trash2,
 } from 'lucide-vue-next'
 import {
   apiWindowMinimize,
   apiWindowToggleMaximize,
   apiWindowClose,
-  apiWindowIsMaximized
+  apiWindowIsMaximized,
 } from '@/services/tauriBridge'
 
 const props = defineProps<{
   activeNav: string
   userName?: string
   userAvatar?: string
+  searchHistory?: string[]
 }>()
 
 const emit = defineEmits<{
   (e: 'search', query: string): void
+  (e: 'remove-history', keyword: string): void
+  (e: 'clear-history'): void
   (e: 'open-account'): void
 }>()
 
 const searchQuery = ref('')
 const isFocus = ref(false)
-const searchHistory = ref<string[]>([
-  '周杰伦 经典合集',
-  'Only My Railgun',
-  '告白气球',
-  '富士山下',
-  'RADWIMPS 铃芽之旅',
-])
 
-// 搜索历史联想（按包含匹配过滤，最多 8 条）
+// 搜索历史联想（按包含匹配过滤，最多显示 8 条）
 const filteredHistory = computed(() => {
+  const list = props.searchHistory || []
   const q = searchQuery.value.trim().toLowerCase()
-  if (!q) return searchHistory.value.slice(0, 8)
-  return searchHistory.value
-    .filter(item => item.toLowerCase().includes(q))
-    .slice(0, 8)
+  if (!q) return list.slice(0, 8)
+  return list.filter((item) => item.toLowerCase().includes(q)).slice(0, 8)
 })
 
-/** 提交非空关键词并更新当前搜索历史展示。 */
+/** 提交非空关键词并通知上层发起搜索与持久化记录。 */
 function submitSearch(term?: string) {
   const target = (term !== undefined ? term : searchQuery.value).trim()
   if (!target) return
   searchQuery.value = target
   isFocus.value = false
-
-  // 记录到历史（去重，置顶）
-  searchHistory.value = [target, ...searchHistory.value.filter(i => i !== target)].slice(0, 30)
   emit('search', target)
 }
 
-/** 从本次界面会话的搜索历史中移除指定关键词。 */
-function removeHistoryItem(e: Event, item: string) {
-  e.stopPropagation()
-  searchHistory.value = searchHistory.value.filter(i => i !== item)
+/** 输入框失焦后延迟关闭下拉框，确保点击下拉项的 mousedown 能先执行。 */
+function handleInputBlur() {
+  window.setTimeout(() => {
+    isFocus.value = false
+  }, 120)
 }
 
-/** 清空当前界面会话的历史下拉列表。 */
-function clearAllHistory(e: Event) {
+/** 阻止聚焦丢失并请求上层删除单条持久化搜索词。 */
+function removeHistoryItem(e: Event, item: string) {
+  e.preventDefault()
   e.stopPropagation()
-  searchHistory.value = []
+  emit('remove-history', item)
+}
+
+/** 阻止聚焦丢失并请求上层清空全部持久化搜索历史。 */
+function clearAllHistory(e: Event) {
+  e.preventDefault()
+  e.stopPropagation()
+  emit('clear-history')
 }
 
 // 窗口控制与最大化监听
@@ -90,8 +90,7 @@ async function minimizeWindow() {
 /** 切换窗口最大化状态并刷新按钮。 */
 async function toggleMaximizeWindow() {
   await apiWindowToggleMaximize()
-  // 切换后延迟小段时间重检状态
-  setTimeout(checkMaximized, 100)
+  window.setTimeout(checkMaximized, 100)
 }
 
 /** 经桥接层请求关闭桌面窗口。 */
@@ -102,9 +101,8 @@ async function closeWindow() {
 /** 标题栏空白区域双击时切换最大化状态。 */
 function handleHeaderDblClick(e: MouseEvent) {
   const target = e.target as HTMLElement | null
-  // 如果双击在输入框、按钮或下拉浮层上，不触发最大化切换
   if (target?.closest('input, button, .cursor-pointer')) return
-  toggleMaximizeWindow()
+  void toggleMaximizeWindow()
 }
 
 onMounted(async () => {
@@ -124,7 +122,7 @@ onUnmounted(() => {
     @dblclick="handleHeaderDblClick"
   >
     <!-- 左侧 Logo 与品牌 -->
-    <div class="flex items-center gap-2.5 w-52 shrink-0">
+    <div class="flex items-center gap-2.5 w-52 shrink-0" data-tauri-drag-region>
       <div class="w-7 h-7 rounded-lg bg-gradient-to-tr from-bili-hot to-bili-pink flex items-center justify-center shadow-glow">
         <Music2 class="w-4 h-4 text-white" />
       </div>
@@ -136,7 +134,7 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <!-- 中间：搜索框与历史联想浮层 -->
+    <!-- 中间：搜索框与持久化历史联想浮层 -->
     <div class="relative w-full max-w-md">
       <div
         class="h-8 rounded-full bg-surface-panel/90 border border-surface-border hover:border-neutral-500 focus-within:!border-bili-hot focus-within:shadow-glow/20 transition-all flex items-center px-3 gap-2"
@@ -148,7 +146,9 @@ onUnmounted(() => {
           placeholder="搜索歌曲、歌手、合集或 BV 号..."
           class="w-full bg-transparent text-xs text-neutral-200 placeholder-neutral-500 outline-none"
           @focus="isFocus = true"
+          @blur="handleInputBlur"
           @keydown.enter="submitSearch()"
+          @keydown.esc="isFocus = false"
         />
         <button
           v-if="searchQuery"
@@ -183,7 +183,7 @@ onUnmounted(() => {
             v-for="item in filteredHistory"
             :key="item"
             class="group flex items-center justify-between px-2.5 py-1.5 rounded-lg hover:bg-surface-hover text-xs text-neutral-300 hover:text-white cursor-pointer transition-colors"
-            @mousedown="submitSearch(item)"
+            @mousedown.prevent="submitSearch(item)"
           >
             <span class="line-clamp-1">{{ item }}</span>
             <button
@@ -209,6 +209,7 @@ onUnmounted(() => {
             v-if="userAvatar"
             :src="userAvatar"
             :alt="userName || '用户头像'"
+            referrerpolicy="no-referrer"
             class="w-full h-full object-cover"
           />
           <User v-else class="w-3 h-3 text-neutral-400" />

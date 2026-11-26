@@ -1,7 +1,7 @@
 <script setup lang="ts">
-/** 展示分P标题与各自时长，将选择结果通知上层。 */
-import { ref, computed } from 'vue'
-import { X, Search, Layers, Play } from 'lucide-vue-next'
+/** 展示分P标题与各自时长，支持懒加载详情状态并将选择结果通知上层。 */
+import { ref, computed, watch } from 'vue'
+import { X, Search, Layers, Play, Loader2 } from 'lucide-vue-next'
 import type { Video, Page } from '@/types/music'
 import { formatDuration } from '@/utils/format'
 import { usePlayerStore } from '@/stores/player'
@@ -9,6 +9,7 @@ import { usePlayerStore } from '@/stores/player'
 const props = defineProps<{
   video: Video | null
   isOpen: boolean
+  loading?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -19,6 +20,15 @@ const emit = defineEmits<{
 const player = usePlayerStore()
 const filterText = ref('')
 
+watch(
+  () => props.isOpen,
+  (open) => {
+    if (open) {
+      filterText.value = ''
+    }
+  }
+)
+
 const filteredPages = computed(() => {
   if (!props.video) return []
   const q = filterText.value.trim().toLowerCase()
@@ -26,13 +36,13 @@ const filteredPages = computed(() => {
   return props.video.pages.filter((p: Page) => p.part.toLowerCase().includes(q))
 })
 
-/** 根据当前视频与cid判断该分P是否正在播放。 */
+/** 根据当前视频与 cid 判断该分P是否正在播放。 */
 function isCurrentActive(page: Page) {
   if (!props.video || player.currentVideo?.bvid !== props.video.bvid) return false
   return player.currentPage?.cid === page.cid
 }
 
-/** 用cid定位分P的原始零起始索引并通知上层。 */
+/** 用 cid 定位分P的原始零起始索引并通知上层。 */
 function select(page: Page) {
   if (!props.video) return
   const originalIndex = props.video.pages.findIndex((p: Page) => p.cid === page.cid)
@@ -59,7 +69,9 @@ function select(page: Page) {
           </div>
           <div class="flex flex-col min-w-0">
             <span class="text-xs font-semibold text-white truncate">{{ video.title }}</span>
-            <span class="text-[11px] text-neutral-400">共 {{ video.pages.length }} 个分P / 歌曲</span>
+            <span class="text-[11px] text-neutral-400">
+              {{ loading ? '正在加载分P列表...' : `共 ${video.pages.length} 个分P / 歌曲` }}
+            </span>
           </div>
         </div>
         <button
@@ -85,8 +97,19 @@ function select(page: Page) {
 
       <!-- 分P列表 -->
       <div class="flex-1 overflow-y-auto p-2 flex flex-col gap-1">
+        <div v-if="loading" class="py-10 flex flex-col items-center justify-center gap-2 text-neutral-400 text-xs">
+          <Loader2 class="w-5 h-5 animate-spin text-bili-hot" />
+          <span>正在获取合集分P信息...</span>
+        </div>
+        <div
+          v-else-if="filteredPages.length === 0"
+          class="py-10 text-center text-xs text-neutral-500"
+        >
+          未找到匹配的分P
+        </div>
         <div
           v-for="page in filteredPages"
+          v-else
           :key="page.cid"
           class="group flex items-center justify-between px-3 py-2 rounded-xl text-xs transition-colors cursor-pointer"
           :class="isCurrentActive(page)

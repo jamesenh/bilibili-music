@@ -1,38 +1,44 @@
-/** 集中封装Tauri调用，浏览器预览回退到演示数据。 */
+/** 集中封装 Tauri 命令调用边界；浏览器预览环境回退到演示数据。 */
 import { invoke } from '@tauri-apps/api/core'
-import type { Video, PlayHistoryItem, CachedTrackItem, FavFolder, UserInfo } from '@/types/music'
+import type {
+  Video,
+  SearchResult,
+  ResolvedAudio,
+  PlayHistoryItem,
+  CachedTrackItem,
+  FavFolder,
+  FavPage,
+  UserInfo,
+} from '@/types/music'
 import { MOCK_VIDEOS } from '@/stores/mockData'
 
-/**
- * 最小化窗口
- */
+/** 判断当前是否运行在 Tauri 桌面容器内。 */
+export function isTauri(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+}
+
+/** 最小化桌面窗口。 */
 export async function apiWindowMinimize(): Promise<void> {
   if (isTauri()) {
     await invoke('window_minimize')
   }
 }
 
-/**
- * 最大化或还原窗口
- */
+/** 最大化或还原桌面窗口。 */
 export async function apiWindowToggleMaximize(): Promise<void> {
   if (isTauri()) {
     await invoke('window_toggle_maximize')
   }
 }
 
-/**
- * 关闭窗口
- */
+/** 关闭桌面窗口。 */
 export async function apiWindowClose(): Promise<void> {
   if (isTauri()) {
     await invoke('window_close')
   }
 }
 
-/**
- * 查询窗口是否最大化
- */
+/** 查询当前窗口是否最大化。 */
 export async function apiWindowIsMaximized(): Promise<boolean> {
   if (isTauri()) {
     return await invoke<boolean>('window_is_maximized')
@@ -40,63 +46,73 @@ export async function apiWindowIsMaximized(): Promise<boolean> {
   return false
 }
 
-/**
- * 判断当前是否运行在 Tauri 桌面容器内
- */
-export function isTauri(): boolean {
-  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
-}
-
-/**
- * 搜索视频
- */
-export async function apiSearch(keyword: string, page = 1): Promise<Video[]> {
+/** 搜索视频并返回当前页与分页信息。 */
+export async function apiSearch(keyword: string, page = 1): Promise<SearchResult> {
   if (isTauri()) {
-    return await invoke<Video[]>('search_videos', { keyword, page })
+    return await invoke<SearchResult>('search_videos', { keyword, page })
   }
-  // 浏览器 Mock 退守逻辑
-  await new Promise(r => setTimeout(r, 200))
-  const q = keyword.toLowerCase()
-  return MOCK_VIDEOS.filter(
-    v => v.title.toLowerCase().includes(q) || v.owner_name.toLowerCase().includes(q)
-  )
+  await new Promise((r) => setTimeout(r, 150))
+  const q = keyword.trim().toLowerCase()
+  const filtered = q
+    ? MOCK_VIDEOS.filter(
+        (v) => v.title.toLowerCase().includes(q) || v.ownerName.toLowerCase().includes(q)
+      )
+    : MOCK_VIDEOS
+  return {
+    videos: filtered,
+    page,
+    totalPages: 1,
+    total: filtered.length,
+  }
 }
 
-/**
- * 获取视频详情（补全分P列表）
- */
+/** 获取视频详情并补全分P列表。 */
 export async function apiGetVideoDetail(bvid: string): Promise<Video> {
   if (isTauri()) {
     return await invoke<Video>('get_video_detail', { bvid })
   }
-  const found = MOCK_VIDEOS.find(v => v.bvid === bvid)
-  if (found) return found
-  return MOCK_VIDEOS[0]
+  const found = MOCK_VIDEOS.find((v) => v.bvid === bvid)
+  return found ?? MOCK_VIDEOS[0]
 }
 
 /**
- * 解析并缓存指定音频
- * 返回本地文件路径（在 Tauri 中可直接使用 asset:// 协议转化为可播放 URL）
+ * 解析并缓存指定分P音频，返回本地路径及实际音质；
+ * 若中途被新的切歌请求取消则返回 null。
  */
 export async function apiResolveAudio(
   video: Video,
   pageIndex: number,
-  qualityId: number
-): Promise<string> {
+  qualityId: number | null
+): Promise<ResolvedAudio | null> {
   if (isTauri()) {
-    return await invoke<string>('resolve_and_cache_audio', {
+    return await invoke<ResolvedAudio | null>('resolve_and_cache_audio', {
       video,
       pageIndex,
       qualityId,
     })
   }
-  // 浏览器开发环境返回空串（使用内置计时器模拟播放）
-  return ''
+  return null
 }
 
-/**
- * 获取最近播放历史
- */
+/** 主动取消后端正在进行的音频解析或下载任务。 */
+export async function apiCancelResolveAudio(): Promise<void> {
+  if (isTauri()) {
+    await invoke('cancel_resolve_audio')
+  }
+}
+
+/** 一键缓存视频全部分P，返回成功缓存的分P数量。 */
+export async function apiCacheVideoPages(
+  video: Video,
+  qualityId: number | null
+): Promise<number> {
+  if (isTauri()) {
+    return await invoke<number>('cache_video_pages', { video, qualityId })
+  }
+  return video.pages.length || 1
+}
+
+/** 获取最近播放历史。 */
 export async function apiGetHistory(): Promise<PlayHistoryItem[]> {
   if (isTauri()) {
     return await invoke<PlayHistoryItem[]>('get_play_history')
@@ -104,27 +120,21 @@ export async function apiGetHistory(): Promise<PlayHistoryItem[]> {
   return []
 }
 
-/**
- * 记录播放历史
- */
+/** 记录播放历史。 */
 export async function apiRecordHistory(item: PlayHistoryItem): Promise<void> {
   if (isTauri()) {
     await invoke('record_play_history', { item })
   }
 }
 
-/**
- * 清空播放历史
- */
+/** 清空播放历史。 */
 export async function apiClearPlayHistory(): Promise<void> {
   if (isTauri()) {
     await invoke('clear_play_history')
   }
 }
 
-/**
- * 获取本地缓存曲目列表
- */
+/** 获取本地缓存曲目列表（后端已先与磁盘文件对账）。 */
 export async function apiGetCachedTracks(): Promise<CachedTrackItem[]> {
   if (isTauri()) {
     return await invoke<CachedTrackItem[]>('get_cached_tracks')
@@ -132,9 +142,23 @@ export async function apiGetCachedTracks(): Promise<CachedTrackItem[]> {
   return []
 }
 
-/**
- * 获取搜索历史
- */
+/** 删除单条本地缓存（先删音频文件再删索引）。 */
+export async function apiDeleteCachedTrack(fileName: string): Promise<boolean> {
+  if (isTauri()) {
+    return await invoke<boolean>('delete_cached_track', { fileName })
+  }
+  return true
+}
+
+/** 清空本地音频缓存，返回实际删除的文件数。 */
+export async function apiClearAudioCache(): Promise<number> {
+  if (isTauri()) {
+    return await invoke<number>('clear_audio_cache')
+  }
+  return 0
+}
+
+/** 获取持久化的搜索历史关键词。 */
 export async function apiGetSearchHistory(): Promise<string[]> {
   if (isTauri()) {
     return await invoke<string[]>('get_search_history')
@@ -142,48 +166,55 @@ export async function apiGetSearchHistory(): Promise<string[]> {
   return ['周杰伦 经典合集', 'Only My Railgun', '告白气球', '富士山下']
 }
 
-/**
- * 获取当前账号信息
- */
+/** 删除单条持久化搜索历史。 */
+export async function apiRemoveSearchHistory(keyword: string): Promise<boolean> {
+  if (isTauri()) {
+    return await invoke<boolean>('remove_search_history', { keyword })
+  }
+  return true
+}
+
+/** 清空全部持久化搜索历史。 */
+export async function apiClearSearchHistory(): Promise<void> {
+  if (isTauri()) {
+    await invoke('clear_search_history')
+  }
+}
+
+/** 获取当前账号登录信息。 */
 export async function apiGetUserInfo(): Promise<UserInfo> {
   if (isTauri()) {
     return await invoke<UserInfo>('get_user_info')
   }
   return {
-    is_login: false,
+    isLogin: false,
     uname: '',
     mid: 0,
     avatar: '',
   }
 }
 
-/**
- * 保存用户 Cookie（返回校验后的用户信息）
- */
+/** 保存用户 Cookie 并返回经 `/nav` 校验后的账号信息。 */
 export async function apiSaveCookie(cookieStr: string): Promise<UserInfo> {
   if (isTauri()) {
     return await invoke<UserInfo>('save_cookie', { cookieStr })
   }
   return {
-    is_login: true,
-    uname: '网页端用户',
+    isLogin: true,
+    uname: '网页端演示用户',
     mid: 10001,
     avatar: '',
   }
 }
 
-/**
- * 登出
- */
+/** 退出登录并删除本地 `session.json`。 */
 export async function apiLogout(): Promise<void> {
   if (isTauri()) {
     await invoke('logout')
   }
 }
 
-/**
- * 获取凭据文件路径
- */
+/** 获取本地会话文件的完整存储路径，供界面明示。 */
 export async function apiGetSessionPath(): Promise<string> {
   if (isTauri()) {
     return await invoke<string>('get_session_path')
@@ -191,25 +222,26 @@ export async function apiGetSessionPath(): Promise<string> {
   return '%APPDATA%\\BiliMusic\\session.json'
 }
 
-/**
- * 获取当前登录用户的收藏夹列表
- */
+/** 获取当前登录用户的收藏夹列表。 */
 export async function apiGetUserFavFolders(): Promise<FavFolder[]> {
   if (isTauri()) {
     return await invoke<FavFolder[]>('get_user_fav_folders')
   }
   return [
-    { id: 101, title: '最爱听的ACG/燃曲', media_count: 18 },
-    { id: 102, title: '粤语老歌金曲精选', media_count: 42 },
+    { id: 101, title: '最爱听的ACG/燃曲', mediaCount: 18, isPrivate: false },
+    { id: 102, title: '粤语老歌金曲精选', mediaCount: 42, isPrivate: true },
   ]
 }
 
-/**
- * 获取指定收藏夹内的视频列表
- */
-export async function apiGetFavResources(mediaId: number, page = 1): Promise<Video[]> {
+/** 获取指定收藏夹内的一页视频及翻页标记。 */
+export async function apiGetFavResources(mediaId: number, page = 1): Promise<FavPage> {
   if (isTauri()) {
-    return await invoke<Video[]>('get_fav_resources', { mediaId, page })
+    return await invoke<FavPage>('get_fav_resources', { mediaId, page })
   }
-  return []
+  return {
+    videos: [],
+    mediaId,
+    mediaCount: 0,
+    hasMore: false,
+  }
 }

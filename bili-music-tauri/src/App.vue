@@ -1,5 +1,5 @@
 <script setup lang="ts">
-/** 组装桌面视图与弹窗，通过桥接层加载列表，通过播放仓库转发点播。 */
+/** 组装桌面视图与弹窗，通过桥接层加载列表，通过播放仓库转发点播与缓存操作。 */
 import { ref, computed, onMounted, watch } from 'vue'
 import TitleBar from '@/components/TitleBar.vue'
 import Sidebar from '@/components/Sidebar.vue'
@@ -13,23 +13,32 @@ import { MOCK_VIDEOS } from '@/stores/mockData'
 import type { Video, CachedTrackItem, PlayHistoryItem, FavFolder, UserInfo } from '@/types/music'
 import {
   apiSearch,
+  apiGetVideoDetail,
+  apiCacheVideoPages,
   apiGetCachedTracks,
+  apiDeleteCachedTrack,
+  apiClearAudioCache,
   apiGetHistory,
   apiClearPlayHistory,
+  apiGetSearchHistory,
+  apiRemoveSearchHistory,
+  apiClearSearchHistory,
   apiGetUserInfo,
   apiGetSessionPath,
   apiGetUserFavFolders,
   apiGetFavResources,
-  isTauri
+  isTauri,
 } from '@/services/tauriBridge'
 import {
   HardDriveDownload,
   Clock,
   FolderHeart,
   Sparkles,
-  Download,
   Trash2,
-  Loader2
+  Loader2,
+  AlertCircle,
+  CheckCircle2,
+  X,
 } from 'lucide-vue-next'
 import { formatSize } from '@/utils/format'
 
@@ -39,6 +48,17 @@ const player = usePlayerStore()
 const currentNav = ref('discover')
 const currentQuery = ref('')
 const isSearching = ref(false)
+const searchPage = ref(1)
+const searchTotalPages = ref(1)
+const isLoadingMore = ref(false)
+
+// 持久化的搜索历史
+const searchHistory = ref<string[]>([])
+
+// 顶部反馈提示（错误 / 通知）
+const noticeMsg = ref('')
+const noticeKind = ref<'info' | 'error'>('info')
+let noticeTimer: number | null = null
 
 // 账号与会话状态
 const userInfo = ref<UserInfo | null>(null)
@@ -48,31 +68,53 @@ const favFolders = ref<FavFolder[]>([])
 // 模态弹层
 const isAccountOpen = ref(false)
 const isPageModalOpen = ref(false)
+const isLoadingPages = ref(false)
 const selectedVideoForPages = ref<Video | null>(null)
 
-// 歌曲数据
-const searchVideos = ref<Video[]>(MOCK_VIDEOS)
+// 歌曲数据（桌面容器初始为空等待真实搜索；仅浏览器预览使用演示数据）
+const searchVideos = ref<Video[]>(isTauri() ? [] : MOCK_VIDEOS)
 const cachedTracks = ref<CachedTrackItem[]>([])
 const cachedTotalSize = ref(0)
 const historyItems = ref<PlayHistoryItem[]>([])
 const favFolderVideos = ref<Video[]>([])
+const currentFavId = ref<number>(0)
 const currentFavTitle = ref('B站云端歌单')
+const favPage = ref(1)
+const favHasMore = ref(false)
 
-// 适配数据类型到统一的 Video 模型供列表渲染
-/** 将缓存记录适配为保留原cid和时长的单分P视频。 */
+/** 显示顶部短暂中文状态或错误通知。 */
+function showNotice(msg: string, kind: 'info' | 'error' = 'info') {
+  noticeMsg.value = msg
+  noticeKind.value = kind
+  if (noticeTimer !== null) {
+    clearTimeout(noticeTimer)
+  }
+  noticeTimer = window.setTimeout(() => {
+    noticeMsg.value = ''
+    noticeTimer = null
+  }, 4500)
+}
+
+/** 主动关闭当前通知条或播放错误。 */
+function dismissNotice() {
+  noticeMsg.value = ''
+  player.clearError()
+}
+
+/** 将缓存记录适配为保留原 cid、分P序号与时长的单分P视频（离线可零网络点播）。 */
 function cachedItemToVideo(c: CachedTrackItem): Video {
   return {
     bvid: c.bvid,
     aid: 0,
     title: c.title,
     pic: c.cover,
-    owner_name: c.artist,
-    owner_mid: 0,
+    ownerName: c.artist,
+    ownerMid: 0,
     duration: c.duration,
     pages: [
       {
         cid: c.cid,
-        page: 1,
+        page: c.pageIndex || 1,
         part: c.part || c.title,
         duration: c.duration,
       },
@@ -87,13 +129,13 @@ function historyItemToVideo(h: PlayHistoryItem): Video {
     aid: 0,
     title: h.title,
     pic: h.cover,
-    owner_name: h.artist,
-    owner_mid: 0,
+    ownerName: h.artist,
+    ownerMid: 0,
     duration: h.duration,
     pages: [
       {
         cid: h.cid,
-        page: 1,
+        page: h.pageIndex || 1,
         part: h.part || h.title,
         duration: h.duration,
       },
@@ -101,45 +143,118 @@ function historyItemToVideo(h: PlayHistoryItem): Video {
   }
 }
 
-// 缓存与历史对应的列表
 const cachedVideos = computed(() => cachedTracks.value.map(cachedItemToVideo))
 const historyVideos = computed(() => historyItems.value.map(historyItemToVideo))
 
-// 当前展示的视频列表
-const currentDisplayVideos = computed(() => {
-  if (currentNav.value === 'discover') return searchVideos.value
-  if (currentNav.value === 'cache') return cachedVideos.value
-  if (currentNav.value === 'history') return historyVideos.value
-  if (currentNav.value.startsWith('fav-')) return favFolderVideos.value
-  return searchVideos.value
-})
+/** 刷新持久化的搜索历史列表。 */
+async function refreshSearchHistory() {
+  try {
+    searchHistory.value = await apiGetSearchHistory()
+  } catch (e) {
+    console.error('获取搜索历史失败', e)
+  }
+}
 
-// 搜索视频
-/** 切换到搜索视图并加载关键词结果，失败时释放忙碌状态。 */
+/** 删除单条搜索历史并同步刷新。 */
+async function handleRemoveSearchHistory(keyword: string) {
+  try {
+    await apiRemoveSearchHistory(keyword)
+    searchHistory.value = searchHistory.value.filter((k) => k !== keyword)
+  } catch (e) {
+    showNotice('删除搜索历史失败', 'error')
+  }
+}
+
+/** 清空全部搜索历史并同步刷新。 */
+async function handleClearSearchHistory() {
+  try {
+    await apiClearSearchHistory()
+    searchHistory.value = []
+  } catch (e) {
+    showNotice('清空搜索历史失败', 'error')
+  }
+}
+
+/** 切换到搜索视图并加载第一页关键词结果，失败时展示中文提示。 */
 async function handleSearch(query: string) {
-  currentQuery.value = query
+  const trimmed = query.trim()
+  if (!trimmed) return
+
+  currentQuery.value = trimmed
   currentNav.value = 'discover'
   isSearching.value = true
+  searchPage.value = 1
 
   try {
-    const results = await apiSearch(query)
-    searchVideos.value = results
+    const res = await apiSearch(trimmed, 1)
+    searchVideos.value = res.videos
+    searchPage.value = res.page
+    searchTotalPages.value = res.totalPages
+    await refreshSearchHistory()
   } catch (err) {
-    console.error('搜索异常', err)
+    showNotice(typeof err === 'string' ? err : '搜索请求失败，请稍后重试', 'error')
   } finally {
     isSearching.value = false
   }
 }
 
-// 刷新并重载各面板数据
+/** 加载搜索结果的下一页并去重追加。 */
+async function handleLoadMoreSearch() {
+  if (isLoadingMore.value || !currentQuery.value || searchPage.value >= searchTotalPages.value) {
+    return
+  }
+  isLoadingMore.value = true
+  try {
+    const nextPage = searchPage.value + 1
+    const res = await apiSearch(currentQuery.value, nextPage)
+    const seen = new Set(searchVideos.value.map((v) => v.bvid))
+    for (const v of res.videos) {
+      if (!seen.has(v.bvid)) {
+        searchVideos.value.push(v)
+        seen.add(v.bvid)
+      }
+    }
+    searchPage.value = res.page
+    searchTotalPages.value = res.totalPages
+  } catch (err) {
+    showNotice(typeof err === 'string' ? err : '加载更多搜索结果失败', 'error')
+  } finally {
+    isLoadingMore.value = false
+  }
+}
+
 /** 刷新缓存展示列表与总占用，读取失败时保留当前界面。 */
 async function refreshCacheList() {
   try {
     const list = await apiGetCachedTracks()
     cachedTracks.value = list
-    cachedTotalSize.value = list.reduce((acc, cur) => acc + cur.sizeBytes, 0)
+    cachedTotalSize.value = list.reduce((acc, cur) => acc + (cur.sizeBytes || 0), 0)
   } catch (e) {
     console.error('获取缓存曲目失败', e)
+  }
+}
+
+/** 删除单条本地缓存曲目并刷新缓存统计。 */
+async function handleDeleteCachedAt(index: number) {
+  const target = cachedTracks.value[index]
+  if (!target) return
+  try {
+    await apiDeleteCachedTrack(target.fileName)
+    await refreshCacheList()
+    showNotice(`已删除缓存：${target.part || target.title}`)
+  } catch (err) {
+    showNotice(typeof err === 'string' ? err : '删除缓存失败（可能正在播放）', 'error')
+  }
+}
+
+/** 清空全部本地音频缓存并刷新缓存统计。 */
+async function handleClearCache() {
+  try {
+    const removed = await apiClearAudioCache()
+    await refreshCacheList()
+    showNotice(`已清理 ${removed} 个音频缓存文件`)
+  } catch (err) {
+    showNotice(typeof err === 'string' ? err : '清空缓存失败', 'error')
   }
 }
 
@@ -157,8 +272,9 @@ async function handleClearHistory() {
   try {
     await apiClearPlayHistory()
     historyItems.value = []
+    showNotice('已清空最近播放记录')
   } catch (e) {
-    console.error('清空播放历史失败', e)
+    showNotice('清空播放历史失败', 'error')
   }
 }
 
@@ -167,7 +283,7 @@ async function refreshFavFolders() {
   try {
     favFolders.value = await apiGetUserFavFolders()
   } catch (e) {
-    console.error('获取收藏夹失败', e)
+    showNotice('获取收藏夹列表失败', 'error')
   }
 }
 
@@ -180,57 +296,122 @@ async function handleNavChange(nav: string) {
     await refreshHistoryList()
   } else if (nav.startsWith('fav-')) {
     const folderId = parseInt(nav.replace('fav-', ''), 10)
+    currentFavId.value = folderId
+    favPage.value = 1
     const folder = favFolders.value.find((f) => f.id === folderId)
     if (folder) {
       currentFavTitle.value = folder.title
     }
     isSearching.value = true
     try {
-      favFolderVideos.value = await apiGetFavResources(folderId, 1)
-    } catch (e) {
-      console.error('拉取收藏夹歌曲失败', e)
+      const pageRes = await apiGetFavResources(folderId, 1)
+      favFolderVideos.value = pageRes.videos
+      favHasMore.value = pageRes.hasMore
+    } catch (err) {
+      showNotice(typeof err === 'string' ? err : '拉取收藏夹歌曲失败', 'error')
       favFolderVideos.value = []
+      favHasMore.value = false
     } finally {
       isSearching.value = false
     }
   }
 }
 
-/** 把用户选择的视频与分P交给播放状态仓库。 */
-function handlePlay(video: Video, pageIndex = 0) {
-  player.playVideo(video, pageIndex)
+/** 加载当前收藏夹的下一页条目。 */
+async function handleLoadMoreFav() {
+  if (isLoadingMore.value || !currentFavId.value || !favHasMore.value) return
+  isLoadingMore.value = true
+  try {
+    const nextPage = favPage.value + 1
+    const pageRes = await apiGetFavResources(currentFavId.value, nextPage)
+    const seen = new Set(favFolderVideos.value.map((v) => v.bvid))
+    for (const v of pageRes.videos) {
+      if (!seen.has(v.bvid)) {
+        favFolderVideos.value.push(v)
+        seen.add(v.bvid)
+      }
+    }
+    favPage.value = nextPage
+    favHasMore.value = pageRes.hasMore
+  } catch (err) {
+    showNotice(typeof err === 'string' ? err : '加载更多收藏夹曲目失败', 'error')
+  } finally {
+    isLoadingMore.value = false
+  }
 }
 
-/** 保存待选择的视频并打开分P选择器。 */
-function handleOpenPages(video: Video) {
+/** 把用户选择的视频与分P交给播放状态仓库。 */
+function handlePlay(video: Video, pageIndex = 0) {
+  void player.playVideo(video, pageIndex)
+}
+
+/** 打开分P选择器；若视频尚未加载分P列表则自动请求详情补齐。 */
+async function handleOpenPages(video: Video | null | undefined) {
+  if (!video) return
   selectedVideoForPages.value = video
   isPageModalOpen.value = true
+
+  if (!video.pages || video.pages.length === 0) {
+    isLoadingPages.value = true
+    try {
+      const detailed = await apiGetVideoDetail(video.bvid)
+      selectedVideoForPages.value = detailed
+    } catch (err) {
+      showNotice(typeof err === 'string' ? err : '加载分P列表失败', 'error')
+    } finally {
+      isLoadingPages.value = false
+    }
+  }
 }
 
 /** 播放弹窗选中的分P并关闭选择器。 */
 function handleSelectPage(pageIndex: number) {
   if (selectedVideoForPages.value) {
-    player.playVideo(selectedVideoForPages.value, pageIndex)
+    void player.playVideo(selectedVideoForPages.value, pageIndex)
     isPageModalOpen.value = false
+  }
+}
+
+/** 一键缓存目标视频的全部分P并更新缓存占用。 */
+async function handleCacheAll(video: Video) {
+  showNotice(`正在缓存《${video.title}》的全部分P...`)
+  try {
+    const count = await apiCacheVideoPages(video, player.quality)
+    await refreshCacheList()
+    showNotice(`已完成《${video.title}》的 ${count} 个分P缓存`)
+  } catch (err) {
+    showNotice(typeof err === 'string' ? err : '缓存合集失败', 'error')
   }
 }
 
 /** 更新账号展示信息并刷新收藏夹。 */
 function handleLoginSuccess(user: UserInfo) {
   userInfo.value = user
-  refreshFavFolders()
+  showNotice(`欢迎回来，${user.uname}`)
+  void refreshFavFolders()
 }
 
-/** 清空账号与收藏夹展示,必要时回到发现页面。 */
+/** 清空账号与收藏夹展示，必要时回到发现页面。 */
 function handleLogoutSuccess() {
   userInfo.value = null
   favFolders.value = []
+  showNotice('已退出登录并清除本地会话')
   if (currentNav.value.startsWith('fav-')) {
     currentNav.value = 'discover'
   }
 }
 
-// 模拟纯网页环境下的进度推进
+// 播放下载产生新缓存文件时自动刷新侧栏缓存大小
+watch(
+  () => player.lastCacheUpdatedAt,
+  (ts) => {
+    if (ts > 0) {
+      void refreshCacheList()
+    }
+  }
+)
+
+// 模拟纯网页预览环境下的进度推进
 let mockTimer: number | null = null
 watch(
   () => player.isPlaying,
@@ -253,22 +434,22 @@ watch(
 )
 
 onMounted(async () => {
-  // 1. 初始化账号与凭据信息
+  // 1. 初始化账号与会话路径
   try {
     userInfo.value = await apiGetUserInfo()
     sessionPath.value = await apiGetSessionPath()
-    if (userInfo.value?.is_login) {
+    if (userInfo.value?.isLogin) {
       await refreshFavFolders()
     }
   } catch (e) {
     console.error('加载用户信息失败', e)
   }
 
-  // 2. 初始化缓存统计
-  await refreshCacheList()
+  // 2. 初始化缓存统计与持久化搜索历史
+  await Promise.all([refreshCacheList(), refreshSearchHistory()])
 
-  // 3. 初始首曲
-  if (searchVideos.value.length > 0) {
+  // 3. 仅浏览器非 Tauri 预览环境预填首曲演示数据
+  if (!isTauri() && searchVideos.value.length > 0) {
     player.currentVideo = searchVideos.value[0]
     player.currentPageIndex = 0
     player.duration = searchVideos.value[0].pages[0]?.duration || 269
@@ -283,9 +464,36 @@ onMounted(async () => {
       :active-nav="currentNav"
       :user-name="userInfo?.uname"
       :user-avatar="userInfo?.avatar"
+      :search-history="searchHistory"
       @search="handleSearch"
+      @remove-history="handleRemoveSearchHistory"
+      @clear-history="handleClearSearchHistory"
       @open-account="isAccountOpen = true"
     />
+
+    <!-- 全局状态 / 错误提示条 -->
+    <div
+      v-if="player.lastError || noticeMsg"
+      class="px-4 py-2 text-xs flex items-center justify-between border-b shrink-0"
+      :class="
+        player.lastError || noticeKind === 'error'
+          ? 'bg-red-500/10 border-red-500/30 text-red-300'
+          : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+      "
+    >
+      <div class="flex items-center gap-2 min-w-0">
+        <AlertCircle v-if="player.lastError || noticeKind === 'error'" class="w-4 h-4 shrink-0" />
+        <CheckCircle2 v-else class="w-4 h-4 shrink-0" />
+        <span class="truncate">{{ player.lastError || noticeMsg }}</span>
+      </div>
+      <button
+        class="p-0.5 rounded hover:bg-white/10 transition-colors shrink-0"
+        title="关闭提示"
+        @click="dismissNotice"
+      >
+        <X class="w-3.5 h-3.5" />
+      </button>
+    </div>
 
     <!-- 主体：侧边栏 + 内容区 + 播放队列抽屉 -->
     <div class="flex flex-1 min-h-0 overflow-hidden relative">
@@ -324,19 +532,37 @@ onMounted(async () => {
             <span class="text-xs">正在搜索 B 站音乐内容...</span>
           </div>
 
+          <!-- 空提示 -->
+          <div
+            v-else-if="searchVideos.length === 0"
+            class="py-16 flex flex-col items-center justify-center gap-2 text-neutral-500 text-xs"
+          >
+            <span>{{ currentQuery ? '未找到匹配的视频结果，换个关键词试试' : '在顶部搜索框输入歌曲、歌手或合集名称开始听歌' }}</span>
+          </div>
+
           <!-- 歌曲列表 -->
           <div v-else class="flex flex-col gap-2">
             <div class="flex items-center justify-between">
               <h2 class="text-sm font-semibold text-white">
                 {{ currentQuery ? '搜索曲目' : '推荐合集' }}
               </h2>
-              <span class="text-xs text-neutral-500">共 {{ searchVideos.length }} 项结果</span>
+              <span class="text-xs text-neutral-500">已加载 {{ searchVideos.length }} 项结果</span>
             </div>
             <TrackTable
               :videos="searchVideos"
               @play="handlePlay"
               @open-pages="handleOpenPages"
+              @cache-all="handleCacheAll"
             />
+            <div v-if="currentQuery && searchPage < searchTotalPages" class="flex justify-center pt-2">
+              <button
+                :disabled="isLoadingMore"
+                class="px-4 py-1.5 rounded-xl text-xs bg-surface-panel hover:bg-surface-hover text-neutral-300 border border-surface-border transition-colors disabled:opacity-50"
+                @click="handleLoadMoreSearch"
+              >
+                {{ isLoadingMore ? '正在加载下一页...' : `加载更多（第 ${searchPage}/${searchTotalPages} 页）` }}
+              </button>
+            </div>
           </div>
         </div>
 
@@ -352,11 +578,28 @@ onMounted(async () => {
                 已缓存 {{ cachedTracks.length }} 首歌曲 · 占用空间 {{ formatSize(cachedTotalSize) }}（离线点播零网络延迟）
               </span>
             </div>
+            <button
+              v-if="cachedTracks.length > 0"
+              class="flex items-center gap-1 text-xs text-neutral-400 hover:text-red-400 transition-colors"
+              @click="handleClearCache"
+            >
+              <Trash2 class="w-3.5 h-3.5" />
+              清空全部缓存
+            </button>
+          </div>
+          <div
+            v-if="cachedVideos.length === 0"
+            class="py-16 text-center text-xs text-neutral-500"
+          >
+            还没有已缓存的音频，播放任意歌曲即可自动缓存到本地
           </div>
           <TrackTable
+            v-else
             :videos="cachedVideos"
+            :show-delete="true"
             @play="handlePlay"
             @open-pages="handleOpenPages"
+            @delete-item="handleDeleteCachedAt"
           />
         </div>
 
@@ -375,10 +618,18 @@ onMounted(async () => {
               清空历史记录
             </button>
           </div>
+          <div
+            v-if="historyVideos.length === 0"
+            class="py-16 text-center text-xs text-neutral-500"
+          >
+            暂无播放历史
+          </div>
           <TrackTable
+            v-else
             :videos="historyVideos"
             @play="handlePlay"
             @open-pages="handleOpenPages"
+            @cache-all="handleCacheAll"
           />
         </div>
 
@@ -389,18 +640,29 @@ onMounted(async () => {
               <FolderHeart class="w-5 h-5 text-bili-hot" />
               <h1 class="text-base font-bold text-white">{{ currentFavTitle }}</h1>
             </div>
-            <span class="text-xs text-neutral-400">共 {{ favFolderVideos.length }} 首歌曲</span>
+            <span class="text-xs text-neutral-400">已加载 {{ favFolderVideos.length }} 首歌曲</span>
           </div>
           <div v-if="isSearching" class="py-12 flex flex-col items-center justify-center gap-2 text-neutral-400">
             <Loader2 class="w-6 h-6 animate-spin text-bili-hot" />
             <span class="text-xs">正在拉取收藏夹歌曲...</span>
           </div>
-          <TrackTable
-            v-else
-            :videos="favFolderVideos"
-            @play="handlePlay"
-            @open-pages="handleOpenPages"
-          />
+          <template v-else>
+            <TrackTable
+              :videos="favFolderVideos"
+              @play="handlePlay"
+              @open-pages="handleOpenPages"
+              @cache-all="handleCacheAll"
+            />
+            <div v-if="favHasMore" class="flex justify-center pt-2">
+              <button
+                :disabled="isLoadingMore"
+                class="px-4 py-1.5 rounded-xl text-xs bg-surface-panel hover:bg-surface-hover text-neutral-300 border border-surface-border transition-colors disabled:opacity-50"
+                @click="handleLoadMoreFav"
+              >
+                {{ isLoadingMore ? '正在加载更多...' : '加载更多收藏夹曲目' }}
+              </button>
+            </div>
+          </template>
         </div>
       </main>
 
@@ -409,12 +671,13 @@ onMounted(async () => {
     </div>
 
     <!-- 底部吸底播放条 -->
-    <PlayerBar @open-pages="handleOpenPages(player.currentVideo || searchVideos[0])" />
+    <PlayerBar @open-pages="handleOpenPages(player.currentVideo)" />
 
     <!-- 多P选择弹窗 -->
     <PageSelectModal
       :video="selectedVideoForPages"
       :is-open="isPageModalOpen"
+      :loading="isLoadingPages"
       @close="isPageModalOpen = false"
       @select-page="handleSelectPage"
     />

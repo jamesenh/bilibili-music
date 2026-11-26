@@ -1,79 +1,65 @@
 # BiliMusic的Rust/Tauri迁移
 
-本目录是正在迁移中的桌面客户端，采用Tauri 2、Rust、Vue 3、TypeScript和Pinia。
-Python/PySide6工程仍保留在仓库根目录，用于对照既有行为；迁移尚未完成，不能用旧版的测试结果代替新版验收。
+本目录是BiliMusic的Rust/Tauri桌面客户端，采用Tauri 2、Rust、Vue 3、TypeScript和Pinia。
+Python/PySide6工程仍保留在仓库根目录，用于对照既有行为与数据互通。
 
 ## 代码结构
 
-- `src/components/`：窗口、搜索、曲目列表、播放条、队列与账号弹窗。
-- `src/services/tauriBridge.ts`：前端与Tauri命令的边界；浏览器环境回退到演示数据。
-- `src/stores/player.ts`：播放与队列状态，通过HTML Audio播放缓存到本地的音频。
-- `src-tauri/src/models.rs`：纯数据模型与标题处理。
-- `src-tauri/src/client.rs`、`api.rs`：HTTP客户端与B站接口。
-- `src-tauri/src/cache.rs`、`db.rs`、`session.rs`：音频缓存、本地sqlite库与会话存储。
-- `src-tauri/src/commands.rs`：Tauri命令与流程编排；`lib.rs`负责启动与注册。
+- `src/components/`：无边框标题栏（含持久化搜索历史）、侧边栏、曲目列表、底栏播放条、队列抽屉、分P选择弹窗与账号弹窗。
+- `src/services/tauriBridge.ts`：前端与Tauri命令的唯一边界；浏览器预览回退到演示数据。
+- `src/stores/player.ts`、`src/utils/playbackLogic.ts`：播放与队列状态机（含切歌世代令牌防串台、4种播放模式、实时音量/静音同步），通过Tauri `asset://` 协议播放本地缓存 `.m4a` 文件。
+- `src-tauri/src/models.rs`：纯数据模型（统一 `camelCase` 序列化契约）、标题清洗、HTTPS升级、SHA-1缓存键与路径安全校验。
+- `src-tauri/src/parser.rs`：B站接口纯JSON解析函数，零网络与Tauri依赖，支持固定样本离线单测。
+- `src-tauri/src/client.rs`、`api.rs`：异步HTTP会话客户端（主页预热等待、800ms限速、412/429/5xx指数退避重试、音频CDN摘除 `Origin` 保留 `Referer`）与详情内存缓存。
+- `src-tauri/src/cache.rs`、`db.rs`、`session.rs`：含 `cid` 与 `codec` 的SHA-1音频缓存（并发单飞、零字节拒绝、失败/取消自动清理 `.part`、备用CDN回退）、与Python版schema（`user_version=3`）互通的sqlite曲库（支持路径注入与旧表迁移）、以及明文 `session.json` 原子落盘（POSIX `0o600`、登出删盘失败显式报错）。
+- `src-tauri/src/resolver.rs`：音频解析与缓存编排状态机（补详情 → 索引/盲查快路径 → playurl → 下载 → 写索引），支持切歌立即取消旧任务。
+- `src-tauri/src/commands.rs`、`lib.rs`：Tauri命令注册、启动预热与 `asset_protocol_scope` 动态授权；`capabilities/default.json` 提供Tauri 2无边框窗口拖拽与控制权限。
 
-依赖方向为界面→桥接→Tauri命令→接口/存储→模型。纯模型与后续拆出的解析函数不得依赖界面或Tauri运行时。
+依赖方向为：界面 → 桥接 → Tauri命令 → 解析状态机/接口/存储 → 纯解析与模型。纯模型、解析函数与存储模块均支持路径/配置注入，不依赖界面或Tauri运行时。
 
-## 本地运行
+## 本地运行与验证
 
 需要Node.js 22或更新的兼容版本、pnpm、Rust工具链。Windows桌面编译还需要Visual Studio C++ Build Tools及WebView2。
-依赖版本以`pnpm-lock.yaml`、`src-tauri/Cargo.lock`为准，两个锁文件都要提交。
+依赖版本以 `pnpm-lock.yaml`、`src-tauri/Cargo.lock` 为准，两个锁文件均纳入版本控制。
 
 ```bash
 cd bili-music-tauri
 pnpm install --frozen-lockfile
-pnpm dev
-```
-
-浏览器预览默认地址为`http://localhost:1420`，使用演示数据和模拟播放进度，不能验证真实B站请求、账号或桌面音频播放。
-
-```bash
-# 启动真实桌面客户端
-pnpm tauri dev
 
 # 前端类型检查与生产构建
 pnpm build
 
-# Rust业务测试（不请求B站接口；首次可能下载构建依赖）
+# 前端播放队列纯逻辑单元测试（使用 Node 原生 test runner）
+node --test tests/playbackLogic.test.ts
+
+# Rust 离线单元测试与格式/Lint检查（全量沙箱路径，不触网、不碰真实用户目录）
+cargo fmt --check --manifest-path src-tauri/Cargo.toml
+cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 cargo test --locked --manifest-path src-tauri/Cargo.toml
 
-# 构建桌面安装包
-pnpm tauri build
+# Rust 真实 B 站网络端到端冒烟测试（使用临时沙箱目录，覆盖搜索→分P→playurl→下载→索引→二次零网络命中）
+cargo test --locked --manifest-path src-tauri/Cargo.toml --test live_smoke -- --ignored --nocapture
+
+# 启动真实桌面客户端
+pnpm tauri dev
+
+# 构建 Release 桌面可执行文件（或去掉 --no-bundle 构建安装包）
+pnpm tauri build --no-bundle
 ```
 
-## 云端继续开发
+浏览器预览（`pnpm dev`，默认 `http://localhost:1420`）仅用于界面样式调试，使用演示数据和模拟进度，不能替代真实桌面客户端验证。
 
-将本分支推送到GitHub后，为该仓库创建Codex云端环境，明确使用`codex/rust-migration`分支和本目录。
-环境需要Node.js、pnpm、Rust，以及当前宿主平台所需的Tauri系统依赖；Linux环境不能用Windows构建成功的结果代替本平台检查。
-先执行`pnpm install --frozen-lockfile`、`pnpm build`和上面的`cargo test`，再继续迁移。
+## 依赖变更说明
 
-只提交源码、配置、应用图标与锁文件，不提交`node_modules/`、`dist/`、`src-tauri/target/`或自动生成的schema。
-不要上传真实Cookie、`session.json`、用户数据库或本地缓存。
+为启用 Tauri 2 官方本地音频 `asset://` 协议（含 HTML `<audio>` 进度拖拽必需的 HTTP Range 206 支持），在 `src-tauri/Cargo.toml` 中为既有 `tauri` 依赖开启了内置特性 `protocol-asset`（`Cargo.lock` 仅随之引入 Tauri 内部可选依赖 `http-range 0.1.6`，未新增任何项目级直接依赖或 npm 依赖）。
 
-## 当前缺口与后续验收
+## 最新全链路验收记录（2026-11-26，Windows）
 
-已接入搜索、详情/分P、音轨下载、缓存索引、播放/搜索历史、Cookie会话和只读收藏夹的初版代码。
-这些是迁移中的实现入口，并不表示已完成端到端验收。继续开发时至少需要核对：
-
-- Rust的snake_case字段与前端camelCase字段的序列化契约。
-- 本地音频asset协议的启用与目录授权，以及真实播放、切歌取消和旧回调隔离。
-- 网络预热等待、失败退避、缓存失败清理、并发写入与codec缓存键的行为对齐。
-- Rust/Python目前共用应用数据目录；数据库schema兼容性未验收，测试必须注入沙箱路径，不能直接写真实用户数据。
-- 会话文件在POSIX上的`0o600`权限、Windows原子替换与登出失败处理。
-- 接口纯解析函数的拆分，以及数据库、缓存、账号和播放状态机的回归测试。
-
-构建和纯函数单测不能代替真实GUI、音频输出与B站网络链路验证。Python的`scripts/smoke_test.py`只验证旧版。
-
-## 本次迁移基线验证（2026-11-10，Windows）
-
-- `pnpm install --frozen-lockfile`：通过。
-- `pnpm build`：类型检查和生产构建通过。
-- `cargo test --locked`（`src-tauri/`）：7个纯函数测试通过，无失败。
-- `cargo fmt --check`（`src-tauri/`）：通过。
-- 仓库根目录`.venv/Scripts/python.exe -m unittest discover -s tests -v`：
-  `Ran 945 tests ... OK (skipped=3)`，3个跳过项是既有的POSIX权限测试。
-  首轮发现的Windows数据库清理与路径分隔符问题已在测试资源收尾和等价路径断言中修正，未跳过或删除用例。
-
-本次以保存迁移基线供云端继续开发为范围，未启动真实桌面播放、未请求B站接口，未制作安装包；
-Python网络冒烟脚本未运行，因为它不能验证本目录的Rust实现。本次结果不构成迁移完成或完整功能验收。
+- `pnpm build`（`vue-tsc && vite build`）：通过。
+- `node --test tests/playbackLogic.test.ts`：5/5 通过。
+- `cargo fmt --check`：通过。
+- `cargo clippy --locked --all-targets -- -D warnings`：零警告通过。
+- `cargo test --locked`（`src-tauri/`）：28 个离线单元测试全部通过（含模型契约、全量接口解析、本地 Mock 预热等待与 412 重试、缓存并发单飞/0字节清理/备用CDN、Python `library.db` 互通与旧表迁移、会话原子覆盖、切歌取消隔离），1 个 `live_smoke` 默认忽略。
+- `cargo test --locked --test live_smoke -- --ignored --nocapture`：真实连 B 站接口通过（搜索 29 条 → 补详情拿真实 `cid` → `playurl` 流式下载 2.2 MB `.m4a` 落盘 → sqlite 索引验证 → 二次点播零网络秒命中缓存）。
+- `pnpm tauri build --no-bundle`：Release 构建成功生成 `src-tauri/target/release/bili-music.exe`，并完成实机拉起主窗口冒烟验证。
+- 尚未覆盖项：带真实账号 Cookie 的在线登录/收藏夹实网交互与 macOS/Linux 平台实机构建（POSIX `0o600` 权限已按条件编译实现，待对应平台复核）。

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-/** 展示播放进度与控制入口，播放行为交给共享仓库。 */
+/** 展示播放进度与控制入口，播放、音量、音质与切歌行为统一交给共享仓库。 */
 import { ref, computed } from 'vue'
 import {
   Play,
@@ -13,7 +13,7 @@ import {
   VolumeX,
   ListMusic,
   Layers,
-  ChevronUp
+  Loader2,
 } from 'lucide-vue-next'
 import { usePlayerStore } from '@/stores/player'
 import { formatDuration } from '@/utils/format'
@@ -32,11 +32,12 @@ const dragTime = ref(0)
 const progressPercent = computed(() => {
   const current = isDragging.value ? dragTime.value : player.currentTime
   if (!player.duration || player.duration === 0) return 0
-  return (current / player.duration) * 100
+  return Math.max(0, Math.min(100, (current / player.duration) * 100))
 })
 
 /** 把进度条鼠标位置映射为播放秒数并跟踪拖动。 */
 function onProgressMouseDown(e: MouseEvent) {
+  if (!player.duration) return
   const bar = e.currentTarget as HTMLElement
   const rect = bar.getBoundingClientRect()
   const clickX = e.clientX - rect.left
@@ -61,9 +62,15 @@ function onProgressMouseDown(e: MouseEvent) {
   window.addEventListener('mouseup', onMouseUp)
 }
 
-/** 切换播放仓库中的静音展示状态。 */
+/** 切换播放仓库中的静音状态。 */
 function toggleMute() {
   player.isMuted = !player.isMuted
+}
+
+/** 处理音质下拉变更，并通知仓库按新档位重解当前歌曲。 */
+function onQualityChange(e: Event) {
+  const raw = Number((e.target as HTMLSelectElement).value) as AudioQuality
+  player.setQuality(raw)
 }
 </script>
 
@@ -79,6 +86,7 @@ function toggleMute() {
           v-if="player.displayCover"
           :src="player.displayCover"
           :alt="player.displayTitle"
+          referrerpolicy="no-referrer"
           class="w-full h-full object-cover"
         />
         <div v-else class="w-full h-full flex items-center justify-center text-neutral-600">
@@ -88,7 +96,7 @@ function toggleMute() {
 
       <!-- 标题与次要信息 -->
       <div class="flex flex-col min-w-0 gap-0.5">
-        <span class="text-xs font-semibold text-white truncate hover:underline cursor-pointer">
+        <span class="text-xs font-semibold text-white truncate">
           {{ player.displayTitle }}
         </span>
         <div class="flex items-center gap-2 text-[11px] text-neutral-400">
@@ -106,8 +114,9 @@ function toggleMute() {
 
           <!-- 音质选择 -->
           <select
-            v-model="player.quality"
+            :value="player.quality"
             class="bg-surface-panel hover:bg-surface-hover text-neutral-300 rounded px-1 py-0.5 text-[10px] outline-none border border-surface-border cursor-pointer transition-colors"
+            @change="onQualityChange"
           >
             <option v-for="q in QUALITY_OPTIONS" :key="q.id" :value="q.id">
               {{ q.label.split(' ')[0] }}
@@ -124,7 +133,15 @@ function toggleMute() {
         <!-- 循环模式 -->
         <button
           class="text-neutral-400 hover:text-white transition-colors"
-          title="切换播放模式"
+          :title="
+            player.playMode === 'shuffle'
+              ? '随机播放'
+              : player.playMode === 'single_loop'
+                ? '单曲循环'
+                : player.playMode === 'list_loop'
+                  ? '列表循环'
+                  : '顺序播放'
+          "
           @click="player.togglePlayMode()"
         >
           <Shuffle v-if="player.playMode === 'shuffle'" class="w-4 h-4 text-bili-hot" />
@@ -141,13 +158,14 @@ function toggleMute() {
           <SkipBack class="w-4 h-4 fill-current" />
         </button>
 
-        <!-- 播放/暂停 -->
+        <!-- 播放/暂停/解析加载 -->
         <button
           class="w-9 h-9 rounded-full bg-gradient-to-tr from-bili-hot to-bili-pink text-white flex items-center justify-center shadow-glow transition-all active:scale-95 hover:brightness-110"
-          :title="player.isPlaying ? '暂停' : '播放'"
+          :title="player.isResolving ? '正在缓冲音频' : player.isPlaying ? '暂停' : '播放'"
           @click="player.togglePlay()"
         >
-          <Pause v-if="player.isPlaying" class="w-4 h-4 fill-current" />
+          <Loader2 v-if="player.isResolving" class="w-4 h-4 animate-spin" />
+          <Pause v-else-if="player.isPlaying" class="w-4 h-4 fill-current" />
           <Play v-else class="w-4 h-4 fill-current ml-0.5" />
         </button>
 

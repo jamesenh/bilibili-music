@@ -1,300 +1,977 @@
-//! 用sqlite保存缓存索引与历史记录，通过共享连接串行访问本地数据库。
+//! 本地sqlite曲库存储：与Python版 `core/library_db.py` 共享完全一致的表结构（user_version=3）。
+//!
+//! 关键设计：
+//! - 路径可注入（`open_at`），测试严禁触碰真实用户配置目录；
+//! - 兼容已有的Python版 `library.db`，并在检测到初版Rust迁移建的旧列结构时自动平滑迁移；
+//! - 库内时间戳沿用Python版的Unix秒（REAL），对外传输模型统一转为Unix毫秒，兼容双向读取。
 
 use anyhow::{anyhow, Result};
 use rusqlite::{params, Connection};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use crate::models::{CachedTrackItem, PlayHistoryItem};
+use crate::models::{is_plain_file_name, CachedTrackItem, PlayHistoryItem};
+
+/// 库结构版本，与Python版 `core/library_db.py` 的 `SCHEMA_VERSION` 保持一致。
+const SCHEMA_VERSION: i32 = 3;
+/// 播放历史保留上限。
+const PLAY_HISTORY_LIMIT: i64 = 200;
+/// 搜索历史保留上限。
+const SEARCH_HISTORY_LIMIT: i64 = 50;
 
 /// 通过互斥锁共享sqlite连接的本地曲库存储。
 #[derive(Clone)]
 pub struct LibraryDb {
     conn: Arc<Mutex<Connection>>,
+    db_path: PathBuf,
+}
+
+/// 将任意毫秒或秒时间戳归一化为库内使用的Unix秒（REAL）。
+fn to_db_seconds(ts: i64) -> f64 {
+    if ts <= 0 {
+        return chrono_now_sec();
+    }
+    if ts > 10_000_000_000 {
+        (ts as f64) / 1000.0
+    } else {
+        ts as f64
+    }
+}
+
+/// 将库内保存的秒（或历史遗留毫秒）时间戳统一转为前端使用的Unix毫秒。
+fn from_db_timestamp_ms(ts: f64) -> i64 {
+    if !ts.is_finite() || ts <= 0.0 {
+        return 0;
+    }
+    if ts > 10_000_000_000.0 {
+        ts.round() as i64
+    } else {
+        (ts * 1000.0).round() as i64
+    }
+}
+
+/// 取得当前Unix秒时间戳（浮点），系统时钟异常时返回0。
+fn chrono_now_sec() -> f64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+/// 查询某张表当前已存在的列名集合，用于检测是否需要从初版Rust表结构迁移。
+fn table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let cols = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<std::result::Result<HashSet<_>, _>>()?;
+    Ok(cols)
 }
 
 impl LibraryDb {
-    /// 打开应用数据目录下的数据库，启用WAL并初始化表结构。
+    /// 打开默认配置目录下的 `BiliMusic/library.db`。
     ///
     /// # Errors
-    /// 配置目录不可用、数据库连接失败或SQL执行、结果解码失败时返回错误。
+    /// 系统配置目录不可用、数据库打开失败或表结构初始化失败时返回错误。
     pub fn new() -> Result<Self> {
         let config_dir = dirs::config_dir()
+            .or_else(dirs::data_local_dir)
             .ok_or_else(|| anyhow!("无法获取用户配置目录"))?
             .join("BiliMusic");
+        Self::open_at(config_dir.join("library.db"))
+    }
 
-        if !config_dir.exists() {
-            std::fs::create_dir_all(&config_dir)?;
+    /// 打开指定路径的sqlite数据库（测试必须通过此入口注入沙箱路径）。
+    ///
+    /// # Errors
+    /// 目录创建失败、数据库连接失败或建表/迁移失败时返回错误。
+    pub fn open_at(db_path: PathBuf) -> Result<Self> {
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent)?;
         }
 
-        let db_path = config_dir.join("library.db");
         let conn = Connection::open(&db_path)?;
-
-        // WAL 模式提升并发与性能
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "busy_timeout", 3000)?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
 
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
+            db_path,
         };
-
-        db.init_tables()?;
+        db.init_and_migrate_tables()?;
         Ok(db)
     }
 
-    /// 幂等创建缓存、播放历史与搜索历史表。
-    ///
-    /// # Errors
-    /// 配置目录不可用、数据库连接失败或SQL执行、结果解码失败时返回错误。
-    fn init_tables(&self) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+    /// 返回当前数据库文件路径。
+    pub fn path(&self) -> &Path {
+        &self.db_path
+    }
 
-        // 1. 已缓存曲目索引表
-        conn.execute(
+    /// 幂等创建与Python版一致的全部表结构，并在遇到初版Rust旧表时无损迁移。
+    fn init_and_migrate_tables(&self) -> Result<()> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("数据库锁已损坏"))?;
+
+        // 1. 兼容迁移：初版Rust建的 cached_tracks 没有 file_name 列
+        let cached_cols = table_columns(&conn, "cached_tracks")?;
+        if !cached_cols.is_empty() && !cached_cols.contains("file_name") {
+            conn.execute_batch(
+                "BEGIN IMMEDIATE;
+                 ALTER TABLE cached_tracks RENAME TO cached_tracks_legacy_rust;
+                 CREATE TABLE cached_tracks (
+                     file_name   TEXT PRIMARY KEY,
+                     bvid        TEXT NOT NULL DEFAULT '',
+                     cid         INTEGER NOT NULL DEFAULT 0,
+                     quality_id  INTEGER NOT NULL DEFAULT 0,
+                     codec       TEXT NOT NULL DEFAULT '',
+                     bandwidth   INTEGER NOT NULL DEFAULT 0,
+                     title       TEXT NOT NULL DEFAULT '',
+                     author      TEXT NOT NULL DEFAULT '',
+                     page_index  INTEGER NOT NULL DEFAULT 1,
+                     page_title  TEXT NOT NULL DEFAULT '',
+                     multipart   INTEGER NOT NULL DEFAULT 0,
+                     duration    INTEGER NOT NULL DEFAULT 0,
+                     cover_url   TEXT NOT NULL DEFAULT '',
+                     size_bytes  INTEGER NOT NULL DEFAULT 0,
+                     cached_at   REAL NOT NULL DEFAULT 0
+                 );",
+            )?;
+            /// 初版Rust迁移遗留的缓存索引行，仅用于一次性无损迁移到标准schema。
+            struct LegacyCachedRow {
+                bvid: String,
+                cid: i64,
+                title: String,
+                part: String,
+                artist: String,
+                cover: String,
+                duration: i64,
+                quality_id: i32,
+                size_bytes: i64,
+                cached_at: f64,
+                file_path: String,
+            }
+
+            let legacy_rows: Vec<LegacyCachedRow> = {
+                let mut stmt = conn.prepare(
+                    "SELECT bvid, cid, title, part, artist, cover, duration, quality_id, size_bytes, cached_at, file_path
+                     FROM cached_tracks_legacy_rust",
+                )?;
+                let iter = stmt.query_map([], |r| {
+                    Ok(LegacyCachedRow {
+                        bvid: r.get(0)?,
+                        cid: r.get(1)?,
+                        title: r.get(2)?,
+                        part: r.get(3)?,
+                        artist: r.get(4)?,
+                        cover: r.get(5)?,
+                        duration: r.get(6)?,
+                        quality_id: r.get(7)?,
+                        size_bytes: r.get(8)?,
+                        cached_at: r.get::<_, f64>(9)?,
+                        file_path: r.get(10)?,
+                    })
+                })?;
+                iter.filter_map(|r| r.ok()).collect()
+            };
+            for row in legacy_rows {
+                let file_name = Path::new(&row.file_path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                if !is_plain_file_name(&file_name) {
+                    continue;
+                }
+                let sec = if row.cached_at > 10_000_000_000.0 {
+                    row.cached_at / 1000.0
+                } else {
+                    row.cached_at
+                };
+                conn.execute(
+                    "INSERT OR REPLACE INTO cached_tracks
+                     (file_name, bvid, cid, quality_id, codec, bandwidth, title, author, page_index,
+                      page_title, multipart, duration, cover_url, size_bytes, cached_at)
+                     VALUES (?1, ?2, ?3, ?4, '', 0, ?5, ?6, 1, ?7, 0, ?8, ?9, ?10, ?11)",
+                    params![
+                        file_name,
+                        row.bvid,
+                        row.cid,
+                        row.quality_id,
+                        row.title,
+                        row.artist,
+                        row.part,
+                        row.duration,
+                        row.cover,
+                        row.size_bytes,
+                        sec
+                    ],
+                )?;
+            }
+            conn.execute_batch("DROP TABLE cached_tracks_legacy_rust; COMMIT;")?;
+        }
+
+        // 2. 兼容迁移：初版Rust建的 play_history 列名为 artist/part/cover 而非 author/page_title/cover_url
+        let history_cols = table_columns(&conn, "play_history")?;
+        if !history_cols.is_empty() && !history_cols.contains("author") {
+            conn.execute_batch(
+                "BEGIN IMMEDIATE;
+                 ALTER TABLE play_history RENAME TO play_history_legacy_rust;
+                 CREATE TABLE play_history (
+                     bvid        TEXT NOT NULL,
+                     cid         INTEGER NOT NULL,
+                     page_index  INTEGER NOT NULL DEFAULT 1,
+                     title       TEXT NOT NULL DEFAULT '',
+                     author      TEXT NOT NULL DEFAULT '',
+                     page_title  TEXT NOT NULL DEFAULT '',
+                     multipart   INTEGER NOT NULL DEFAULT 0,
+                     duration    INTEGER NOT NULL DEFAULT 0,
+                     cover_url   TEXT NOT NULL DEFAULT '',
+                     played_at   REAL NOT NULL DEFAULT 0,
+                     PRIMARY KEY (bvid, cid)
+                 );
+                 INSERT OR REPLACE INTO play_history
+                     (bvid, cid, page_index, title, author, page_title, multipart, duration, cover_url, played_at)
+                 SELECT
+                     bvid, cid, 1, title, artist, part, 0, duration, cover,
+                     CASE WHEN played_at > 10000000000 THEN played_at / 1000.0 ELSE played_at END
+                 FROM play_history_legacy_rust;
+                 DROP TABLE play_history_legacy_rust;
+                 COMMIT;",
+            )?;
+        }
+
+        // 3. 按Python版标准幂等建表与索引
+        conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS cached_tracks (
-                bvid TEXT NOT NULL,
-                cid INTEGER NOT NULL,
-                title TEXT NOT NULL,
-                part TEXT NOT NULL,
-                artist TEXT NOT NULL,
-                cover TEXT NOT NULL,
-                duration INTEGER NOT NULL,
-                quality_id INTEGER NOT NULL,
-                size_bytes INTEGER NOT NULL,
-                cached_at INTEGER NOT NULL,
-                file_path TEXT NOT NULL,
-                PRIMARY KEY (bvid, cid, quality_id)
-            )",
-            [],
+                 file_name   TEXT PRIMARY KEY,
+                 bvid        TEXT NOT NULL DEFAULT '',
+                 cid         INTEGER NOT NULL DEFAULT 0,
+                 quality_id  INTEGER NOT NULL DEFAULT 0,
+                 codec       TEXT NOT NULL DEFAULT '',
+                 bandwidth   INTEGER NOT NULL DEFAULT 0,
+                 title       TEXT NOT NULL DEFAULT '',
+                 author      TEXT NOT NULL DEFAULT '',
+                 page_index  INTEGER NOT NULL DEFAULT 1,
+                 page_title  TEXT NOT NULL DEFAULT '',
+                 multipart   INTEGER NOT NULL DEFAULT 0,
+                 duration    INTEGER NOT NULL DEFAULT 0,
+                 cover_url   TEXT NOT NULL DEFAULT '',
+                 size_bytes  INTEGER NOT NULL DEFAULT 0,
+                 cached_at   REAL NOT NULL DEFAULT 0
+             );
+             CREATE INDEX IF NOT EXISTS idx_cached_tracks_video ON cached_tracks (bvid, cid);
+             CREATE TABLE IF NOT EXISTS download_tasks (
+                 bvid        TEXT PRIMARY KEY,
+                 title       TEXT NOT NULL DEFAULT '',
+                 author      TEXT NOT NULL DEFAULT '',
+                 cover_url   TEXT NOT NULL DEFAULT '',
+                 total_pages INTEGER NOT NULL DEFAULT 0,
+                 done_pages  INTEGER NOT NULL DEFAULT 0,
+                 bytes_done  INTEGER NOT NULL DEFAULT 0,
+                 page_index  INTEGER NOT NULL DEFAULT 0,
+                 state       TEXT NOT NULL DEFAULT 'paused',
+                 error       TEXT NOT NULL DEFAULT '',
+                 created_at  REAL NOT NULL DEFAULT 0,
+                 updated_at  REAL NOT NULL DEFAULT 0
+             );
+             CREATE TABLE IF NOT EXISTS play_history (
+                 bvid        TEXT NOT NULL,
+                 cid         INTEGER NOT NULL,
+                 page_index  INTEGER NOT NULL DEFAULT 1,
+                 title       TEXT NOT NULL DEFAULT '',
+                 author      TEXT NOT NULL DEFAULT '',
+                 page_title  TEXT NOT NULL DEFAULT '',
+                 multipart   INTEGER NOT NULL DEFAULT 0,
+                 duration    INTEGER NOT NULL DEFAULT 0,
+                 cover_url   TEXT NOT NULL DEFAULT '',
+                 played_at   REAL NOT NULL DEFAULT 0,
+                 PRIMARY KEY (bvid, cid)
+             );
+             CREATE TABLE IF NOT EXISTS search_history (
+                 keyword     TEXT PRIMARY KEY NOT NULL,
+                 searched_at REAL NOT NULL DEFAULT 0
+             );",
         )?;
-
-        // 2. 最近播放历史表
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS play_history (
-                bvid TEXT NOT NULL,
-                cid INTEGER NOT NULL,
-                title TEXT NOT NULL,
-                part TEXT NOT NULL,
-                artist TEXT NOT NULL,
-                cover TEXT NOT NULL,
-                duration INTEGER NOT NULL,
-                played_at INTEGER NOT NULL,
-                PRIMARY KEY (bvid, cid)
-            )",
-            [],
-        )?;
-
-        // 3. 搜索历史表
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS search_history (
-                keyword TEXT PRIMARY KEY NOT NULL,
-                searched_at INTEGER NOT NULL
-            )",
-            [],
-        )?;
-
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(())
     }
 
-    // --- 播放历史 ---
-    /// 按视频与cid更新最近播放记录，并只保留最近200条。
+    // ------------------------------------------------------------ 播放历史
+
+    /// 按 `(bvid, cid)` 更新最近播放记录并只保留最近200条。
     ///
     /// # Errors
-    /// 配置目录不可用、数据库连接失败或SQL执行、结果解码失败时返回错误。
+    /// 数据库加锁失败或SQL执行失败时返回错误。
     pub fn record_play_history(&self, item: &PlayHistoryItem) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        if item.bvid.trim().is_empty() || item.cid <= 0 {
+            return Ok(());
+        }
+        let conn = self.conn.lock().map_err(|_| anyhow!("数据库锁已损坏"))?;
+        let played_sec = to_db_seconds(item.played_at);
+        let page_index = item.page_index.max(1);
+        let multipart = if !item.part.is_empty() && item.part != item.title {
+            1
+        } else {
+            0
+        };
+
         conn.execute(
-            "INSERT INTO play_history (bvid, cid, title, part, artist, cover, duration, played_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO play_history
+                (bvid, cid, page_index, title, author, page_title, multipart, duration, cover_url, played_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(bvid, cid) DO UPDATE SET
-                played_at = excluded.played_at,
-                title = excluded.title,
-                part = excluded.part",
+                page_index = excluded.page_index,
+                title      = excluded.title,
+                author     = excluded.author,
+                page_title = excluded.page_title,
+                multipart  = excluded.multipart,
+                duration   = excluded.duration,
+                cover_url  = excluded.cover_url,
+                played_at  = excluded.played_at",
             params![
                 item.bvid,
                 item.cid,
+                page_index,
                 item.title,
-                item.part,
                 item.artist,
+                item.part,
+                multipart,
+                item.duration.max(0),
                 item.cover,
-                item.duration,
-                item.played_at
+                played_sec,
             ],
         )?;
 
-        // 裁剪超出 200 条的历史记录
         conn.execute(
-            "DELETE FROM play_history WHERE (bvid, cid) NOT IN (
-                SELECT bvid, cid FROM play_history ORDER BY played_at DESC LIMIT 200
+            "DELETE FROM play_history WHERE rowid NOT IN (
+                SELECT rowid FROM play_history ORDER BY played_at DESC, rowid DESC LIMIT ?1
             )",
-            [],
+            params![PLAY_HISTORY_LIMIT],
         )?;
 
         Ok(())
     }
 
-    /// 按时间倒序读取最多200条播放记录。
+    /// 按最近播放时间倒序读取最多200条播放记录。
     ///
     /// # Errors
-    /// 配置目录不可用、数据库连接失败或SQL执行、结果解码失败时返回错误。
+    /// 数据库加锁失败或查询失败时返回错误。
     pub fn get_play_history(&self) -> Result<Vec<PlayHistoryItem>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().map_err(|_| anyhow!("数据库锁已损坏"))?;
         let mut stmt = conn.prepare(
-            "SELECT bvid, cid, title, part, artist, cover, duration, played_at
-             FROM play_history ORDER BY played_at DESC LIMIT 200",
+            "SELECT bvid, cid, page_index, title, page_title, author, cover_url, duration, played_at
+             FROM play_history
+             ORDER BY played_at DESC, rowid DESC
+             LIMIT ?1",
         )?;
 
-        let rows = stmt.query_map([], |row| {
+        let rows = stmt.query_map(params![PLAY_HISTORY_LIMIT], |row| {
+            let bvid: String = row.get(0)?;
+            let cid: i64 = row.get(1)?;
+            let page_index: i32 = row.get::<_, i32>(2).unwrap_or(1).max(1);
+            let title: String = row.get(3)?;
+            let part: String = row.get(4)?;
+            let artist: String = row.get(5)?;
+            let cover: String = row.get(6)?;
+            let duration: i64 = row.get::<_, i64>(7).unwrap_or(0).max(0);
+            let played_at: f64 = row.get::<_, f64>(8).unwrap_or(0.0);
             Ok(PlayHistoryItem {
-                bvid: row.get(0)?,
-                cid: row.get(1)?,
-                title: row.get(2)?,
-                part: row.get(3)?,
-                artist: row.get(4)?,
-                cover: row.get(5)?,
-                duration: row.get(6)?,
-                played_at: row.get(7)?,
+                bvid,
+                cid,
+                page_index,
+                title,
+                part,
+                artist,
+                cover,
+                duration,
+                played_at: from_db_timestamp_ms(played_at),
             })
         })?;
 
         let mut list = Vec::new();
         for r in rows {
-            list.push(r?);
+            let item = r?;
+            if !item.bvid.is_empty() && item.cid > 0 {
+                list.push(item);
+            }
         }
         Ok(list)
     }
 
-    /// 仅删除播放历史表中的记录。
+    /// 清空播放历史，保留缓存索引与搜索历史。
     ///
     /// # Errors
-    /// 配置目录不可用、数据库连接失败或SQL执行、结果解码失败时返回错误。
+    /// 数据库加锁失败或删除失败时返回错误。
     pub fn clear_play_history(&self) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().map_err(|_| anyhow!("数据库锁已损坏"))?;
         conn.execute("DELETE FROM play_history", [])?;
         Ok(())
     }
 
-    // --- 搜索历史 ---
-    /// 更新关键词的搜索时间，并只保留最近50条。
+    // ------------------------------------------------------------ 搜索历史
+
+    /// 更新关键词搜索时间并裁剪至最近50条；空白关键词直接忽略。
     ///
     /// # Errors
-    /// 配置目录不可用、数据库连接失败或SQL执行、结果解码失败时返回错误。
+    /// 数据库加锁失败或SQL执行失败时返回错误。
     pub fn record_search(&self, keyword: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        let now = chrono_now_ms();
+        let trimmed = keyword.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.lock().map_err(|_| anyhow!("数据库锁已损坏"))?;
+        let now_sec = chrono_now_sec();
         conn.execute(
             "INSERT INTO search_history (keyword, searched_at) VALUES (?1, ?2)
              ON CONFLICT(keyword) DO UPDATE SET searched_at = excluded.searched_at",
-            params![keyword, now],
+            params![trimmed, now_sec],
         )?;
 
-        // 最多保留 50 条
         conn.execute(
-            "DELETE FROM search_history WHERE keyword NOT IN (
-                SELECT keyword FROM search_history ORDER BY searched_at DESC LIMIT 50
+            "DELETE FROM search_history WHERE rowid NOT IN (
+                SELECT rowid FROM search_history ORDER BY searched_at DESC, rowid DESC LIMIT ?1
             )",
-            [],
+            params![SEARCH_HISTORY_LIMIT],
         )?;
 
         Ok(())
     }
 
-    /// 按时间倒序读取最多50个搜索关键词。
+    /// 按最近搜索时间倒序读取最多50个关键词。
     ///
     /// # Errors
-    /// 配置目录不可用、数据库连接失败或SQL执行、结果解码失败时返回错误。
+    /// 数据库加锁失败或查询失败时返回错误。
     pub fn get_search_history(&self) -> Result<Vec<String>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt =
-            conn.prepare("SELECT keyword FROM search_history ORDER BY searched_at DESC LIMIT 50")?;
-        let rows = stmt.query_map([], |row| row.get(0))?;
+        let conn = self.conn.lock().map_err(|_| anyhow!("数据库锁已损坏"))?;
+        let mut stmt = conn.prepare(
+            "SELECT keyword FROM search_history ORDER BY searched_at DESC, rowid DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![SEARCH_HISTORY_LIMIT], |row| row.get::<_, String>(0))?;
 
         let mut list = Vec::new();
         for r in rows {
-            list.push(r?);
+            let kw = r?.trim().to_string();
+            if !kw.is_empty() {
+                list.push(kw);
+            }
         }
         Ok(list)
     }
 
-    /// 仅删除关键词历史表中的记录。
+    /// 删除单条搜索关键词记录。
     ///
     /// # Errors
-    /// 配置目录不可用、数据库连接失败或SQL执行、结果解码失败时返回错误。
+    /// 数据库加锁失败或删除失败时返回错误。
+    pub fn remove_search_history(&self, keyword: &str) -> Result<bool> {
+        let trimmed = keyword.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().map_err(|_| anyhow!("数据库锁已损坏"))?;
+        let affected = conn.execute(
+            "DELETE FROM search_history WHERE keyword = ?1",
+            params![trimmed],
+        )?;
+        Ok(affected > 0)
+    }
+
+    /// 清空全部搜索历史。
+    ///
+    /// # Errors
+    /// 数据库加锁失败或删除失败时返回错误。
     pub fn clear_search_history(&self) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().map_err(|_| anyhow!("数据库锁已损坏"))?;
         conn.execute("DELETE FROM search_history", [])?;
         Ok(())
     }
 
-    // --- 缓存索引 ---
-    /// 按视频、cid和音质写入或更新缓存索引。
+    // ------------------------------------------------------------ 缓存索引
+
+    /// 按 `file_name` 写入或更新缓存索引，重复记录保留首次 `cached_at` 不刷新。
     ///
     /// # Errors
-    /// 配置目录不可用、数据库连接失败或SQL执行、结果解码失败时返回错误。
+    /// 文件名非法、数据库加锁失败或SQL执行失败时返回错误。
     pub fn record_cache_index(&self, item: &CachedTrackItem) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let file_name = if !item.file_name.is_empty() {
+            item.file_name.clone()
+        } else {
+            Path::new(&item.file_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        if !is_plain_file_name(&file_name) {
+            return Err(anyhow!("非法的缓存索引文件名"));
+        }
+
+        let conn = self.conn.lock().map_err(|_| anyhow!("数据库锁已损坏"))?;
+        let cached_sec = to_db_seconds(item.cached_at);
+        let page_index = item.page_index.max(1);
+        let multipart = if !item.part.is_empty() && item.part != item.title {
+            1
+        } else {
+            0
+        };
+
+        // 冲突时保留原有的 cached_at，与Python版 CacheIndex.remember 语义一致
         conn.execute(
-            "INSERT INTO cached_tracks (bvid, cid, title, part, artist, cover, duration, quality_id, size_bytes, cached_at, file_path)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-             ON CONFLICT(bvid, cid, quality_id) DO UPDATE SET
-                cached_at = excluded.cached_at,
-                size_bytes = excluded.size_bytes",
+            "INSERT INTO cached_tracks
+                (file_name, bvid, cid, quality_id, codec, bandwidth, title, author, page_index,
+                 page_title, multipart, duration, cover_url, size_bytes, cached_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             ON CONFLICT(file_name) DO UPDATE SET
+                bvid       = excluded.bvid,
+                cid        = excluded.cid,
+                quality_id = excluded.quality_id,
+                codec      = excluded.codec,
+                bandwidth  = excluded.bandwidth,
+                title      = excluded.title,
+                author     = excluded.author,
+                page_index = excluded.page_index,
+                page_title = excluded.page_title,
+                multipart  = excluded.multipart,
+                duration   = excluded.duration,
+                cover_url  = excluded.cover_url,
+                size_bytes = CASE WHEN excluded.size_bytes > 0 THEN excluded.size_bytes ELSE cached_tracks.size_bytes END",
             params![
+                file_name,
                 item.bvid,
                 item.cid,
-                item.title,
-                item.part,
-                item.artist,
-                item.cover,
-                item.duration,
                 item.quality_id,
-                item.size_bytes,
-                item.cached_at,
-                item.file_path
+                item.codec,
+                item.bandwidth.max(0),
+                item.title,
+                item.artist,
+                page_index,
+                item.part,
+                multipart,
+                item.duration.max(0),
+                item.cover,
+                item.size_bytes.max(0),
+                cached_sec,
             ],
         )?;
         Ok(())
     }
 
-    /// 按缓存时间倒序读取缓存曲目及本地路径。
+    /// 按 `(bvid, cid)` 在索引中反查已落盘且磁盘文件仍存在的最佳缓存记录。
+    ///
+    /// 指定 `preferred_quality` 时优先精准匹配；未指定时按 `(bandwidth, quality_id)` 选最高档。
     ///
     /// # Errors
-    /// 配置目录不可用、数据库连接失败或SQL执行、结果解码失败时返回错误。
-    pub fn get_cached_tracks(&self) -> Result<Vec<CachedTrackItem>> {
-        let conn = self.conn.lock().unwrap();
+    /// 数据库加锁失败或查询失败时返回错误。
+    pub fn find_cached_track(
+        &self,
+        bvid: &str,
+        cid: i64,
+        preferred_quality: Option<i32>,
+        cache_dir: &Path,
+    ) -> Result<Option<CachedTrackItem>> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("数据库锁已损坏"))?;
         let mut stmt = conn.prepare(
-            "SELECT bvid, cid, title, part, artist, cover, duration, quality_id, size_bytes, cached_at, file_path
-             FROM cached_tracks ORDER BY cached_at DESC",
+            "SELECT file_name, bvid, cid, page_index, title, page_title, author, cover_url,
+                    duration, quality_id, codec, bandwidth, size_bytes, cached_at
+             FROM cached_tracks
+             WHERE bvid = ?1 AND cid = ?2",
         )?;
 
-        let rows = stmt.query_map([], |row| {
-            Ok(CachedTrackItem {
-                bvid: row.get(0)?,
-                cid: row.get(1)?,
-                title: row.get(2)?,
-                part: row.get(3)?,
-                artist: row.get(4)?,
-                cover: row.get(5)?,
-                duration: row.get(6)?,
-                quality_id: row.get(7)?,
-                size_bytes: row.get(8)?,
-                cached_at: row.get(9)?,
-                file_path: row.get(10)?,
-            })
+        let rows = stmt.query_map(params![bvid, cid], |row| {
+            decode_cached_track_row(row, cache_dir)
         })?;
 
+        let mut candidates = Vec::new();
+        for r in rows {
+            if let Some(item) = r? {
+                let path = Path::new(&item.file_path);
+                if path
+                    .metadata()
+                    .map(|m| m.is_file() && m.len() > 0)
+                    .unwrap_or(false)
+                {
+                    candidates.push(item);
+                }
+            }
+        }
+
+        if let Some(qid) = preferred_quality {
+            if let Some(exact) = candidates
+                .iter()
+                .filter(|c| c.quality_id == qid)
+                .max_by(|a, b| a.bandwidth.cmp(&b.bandwidth))
+                .cloned()
+            {
+                return Ok(Some(exact));
+            }
+            return Ok(None);
+        }
+
+        let best = candidates.into_iter().max_by(|a, b| {
+            a.bandwidth
+                .cmp(&b.bandwidth)
+                .then_with(|| a.quality_id.cmp(&b.quality_id))
+        });
+        Ok(best)
+    }
+
+    /// 按写入倒序读取全部已缓存曲目，并结合当前缓存目录拼出完整 `file_path`。
+    ///
+    /// # Errors
+    /// 数据库加锁失败或查询失败时返回错误。
+    pub fn get_cached_tracks(&self, cache_dir: &Path) -> Result<Vec<CachedTrackItem>> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("数据库锁已损坏"))?;
+        let mut stmt = conn.prepare(
+            "SELECT file_name, bvid, cid, page_index, title, page_title, author, cover_url,
+                    duration, quality_id, codec, bandwidth, size_bytes, cached_at
+             FROM cached_tracks
+             ORDER BY rowid DESC",
+        )?;
+
+        let rows = stmt.query_map([], |row| decode_cached_track_row(row, cache_dir))?;
         let mut list = Vec::new();
         for r in rows {
-            list.push(r?);
+            if let Some(item) = r? {
+                list.push(item);
+            }
         }
         Ok(list)
     }
+
+    /// 按纯文件名删除单条缓存索引记录。
+    ///
+    /// # Errors
+    /// 数据库加锁失败或删除失败时返回错误。
+    pub fn delete_cached_track(&self, file_name: &str) -> Result<bool> {
+        if !is_plain_file_name(file_name) {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().map_err(|_| anyhow!("数据库锁已损坏"))?;
+        let affected = conn.execute(
+            "DELETE FROM cached_tracks WHERE file_name = ?1",
+            params![file_name],
+        )?;
+        Ok(affected > 0)
+    }
+
+    /// 将索引与磁盘现存文件对账，剪掉文件已被手删的僵尸记录。
+    ///
+    /// # Errors
+    /// 数据库加锁失败或删除失败时返回错误。
+    pub fn prune_cached_tracks(&self, alive_file_names: &[String]) -> Result<usize> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("数据库锁已损坏"))?;
+        if alive_file_names.is_empty() {
+            let n = conn.execute("DELETE FROM cached_tracks", [])?;
+            return Ok(n);
+        }
+
+        let alive_set: HashSet<&str> = alive_file_names.iter().map(String::as_str).collect();
+        let existing: Vec<String> = {
+            let mut stmt = conn.prepare("SELECT file_name FROM cached_tracks")?;
+            let iter = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            iter.filter_map(|r| r.ok()).collect()
+        };
+
+        let mut removed = 0usize;
+        for name in existing {
+            if !alive_set.contains(name.as_str()) {
+                removed += conn.execute(
+                    "DELETE FROM cached_tracks WHERE file_name = ?1",
+                    params![name],
+                )?;
+            }
+        }
+        Ok(removed)
+    }
 }
 
-/// 取得Unix毫秒时间戳，系统时钟早于纪元时返回零。
-fn chrono_now_ms() -> i64 {
+/// 将 `cached_tracks` 查询行解码为前端模型，遇到非法文件名或缺失 `bvid`/`cid` 时返回 `None`。
+fn decode_cached_track_row(
+    row: &rusqlite::Row<'_>,
+    cache_dir: &Path,
+) -> rusqlite::Result<Option<CachedTrackItem>> {
+    let file_name: String = row.get(0)?;
+    let bvid: String = row.get(1)?;
+    let cid: i64 = row.get(2)?;
+    if !is_plain_file_name(&file_name) || bvid.is_empty() || cid <= 0 {
+        return Ok(None);
+    }
+
+    let page_index: i32 = row.get::<_, i32>(3).unwrap_or(1).max(1);
+    let title: String = row.get(4)?;
+    let part: String = row.get(5)?;
+    let artist: String = row.get(6)?;
+    let cover: String = row.get(7)?;
+    let duration: i64 = row.get::<_, i64>(8).unwrap_or(0).max(0);
+    let quality_id: i32 = row.get(9)?;
+    let codec: String = row.get(10)?;
+    let bandwidth: i64 = row.get::<_, i64>(11).unwrap_or(0).max(0);
+    let size_bytes: i64 = row.get::<_, i64>(12).unwrap_or(0).max(0);
+    let cached_at: f64 = row.get::<_, f64>(13).unwrap_or(0.0);
+
+    let file_path = cache_dir.join(&file_name).to_string_lossy().to_string();
+
+    Ok(Some(CachedTrackItem {
+        file_name,
+        bvid,
+        cid,
+        page_index,
+        title,
+        part,
+        artist,
+        cover,
+        duration,
+        quality_id,
+        codec,
+        bandwidth,
+        size_bytes,
+        cached_at: from_db_timestamp_ms(cached_at),
+        file_path,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    //! 使用沙箱路径验证Python库互通、初版Rust旧表自动迁移以及历史与索引读写。
+
+    use rusqlite::Connection;
+    use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+
+    use super::LibraryDb;
+    use crate::models::{CachedTrackItem, PlayHistoryItem};
+
+    /// 生成位于系统临时目录下的唯一沙箱目录。
+    fn sandbox_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "bilimusic_db_test_{label}_{}_{nanos}",
+            std::process::id()
+        ))
+    }
+
+    /// Rust版必须无损读写Python版已创建的library.db，并保留首次cached_at。
+    #[test]
+    fn interoperates_with_python_library_schema() {
+        let root = sandbox_dir("py_compat");
+        std::fs::create_dir_all(&root).unwrap();
+        let db_path = root.join("library.db");
+        let cache_dir = root.join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        // 模拟Python版建库并写入一条缓存索引与一条播放历史
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE cached_tracks (
+                    file_name TEXT PRIMARY KEY, bvid TEXT NOT NULL DEFAULT '',
+                    cid INTEGER NOT NULL DEFAULT 0, quality_id INTEGER NOT NULL DEFAULT 0,
+                    codec TEXT NOT NULL DEFAULT '', bandwidth INTEGER NOT NULL DEFAULT 0,
+                    title TEXT NOT NULL DEFAULT '', author TEXT NOT NULL DEFAULT '',
+                    page_index INTEGER NOT NULL DEFAULT 1, page_title TEXT NOT NULL DEFAULT '',
+                    multipart INTEGER NOT NULL DEFAULT 0, duration INTEGER NOT NULL DEFAULT 0,
+                    cover_url TEXT NOT NULL DEFAULT '', size_bytes INTEGER NOT NULL DEFAULT 0,
+                    cached_at REAL NOT NULL DEFAULT 0
+                );
+                INSERT INTO cached_tracks VALUES (
+                    'py001.m4a', 'BV1py', 1001, 30280, 'mp4a.40.2', 192000,
+                    '晴天', '周杰伦', 1, 'P1 晴天', 1, 269, 'https://img/a.jpg', 4096, 1700000000.0
+                );
+                CREATE TABLE play_history (
+                    bvid TEXT NOT NULL, cid INTEGER NOT NULL, page_index INTEGER NOT NULL DEFAULT 1,
+                    title TEXT NOT NULL DEFAULT '', author TEXT NOT NULL DEFAULT '',
+                    page_title TEXT NOT NULL DEFAULT '', multipart INTEGER NOT NULL DEFAULT 0,
+                    duration INTEGER NOT NULL DEFAULT 0, cover_url TEXT NOT NULL DEFAULT '',
+                    played_at REAL NOT NULL DEFAULT 0, PRIMARY KEY (bvid, cid)
+                );
+                INSERT INTO play_history VALUES (
+                    'BV1py', 1001, 1, '晴天', '周杰伦', 'P1 晴天', 1, 269, 'https://img/a.jpg', 1700000100.0
+                );
+                CREATE TABLE search_history (keyword TEXT PRIMARY KEY NOT NULL, searched_at REAL NOT NULL DEFAULT 0);
+                INSERT INTO search_history VALUES ('周杰伦', 1700000200.0);",
+            )
+            .unwrap();
+        }
+        std::fs::write(cache_dir.join("py001.m4a"), b"AUDIO").unwrap();
+
+        let db = LibraryDb::open_at(db_path).unwrap();
+        let cached = db.get_cached_tracks(&cache_dir).unwrap();
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].file_name, "py001.m4a");
+        assert_eq!(cached[0].artist, "周杰伦");
+        assert_eq!(cached[0].cached_at, 1_700_000_000_000);
+
+        // 重复写入相同file_name时首次cached_at必须保持不变
+        let mut updated = cached[0].clone();
+        updated.cached_at = 1_800_000_000_000;
+        db.record_cache_index(&updated).unwrap();
+        let cached_after = db.get_cached_tracks(&cache_dir).unwrap();
+        assert_eq!(cached_after[0].cached_at, 1_700_000_000_000);
+
+        // 索引反查应命中真实磁盘文件
+        let found = db
+            .find_cached_track("BV1py", 1001, None, &cache_dir)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.file_name, "py001.m4a");
+
+        // 播放历史与搜索历史均应无损读取
+        let history = db.get_play_history().unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].played_at, 1_700_000_100_000);
+        assert_eq!(db.get_search_history().unwrap(), vec!["周杰伦"]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 初版Rust迁移创建的旧列结构必须在打开时自动迁移且数据不丢失。
+    #[test]
+    fn migrates_legacy_rust_schema_cleanly() {
+        let root = sandbox_dir("legacy_rust");
+        std::fs::create_dir_all(&root).unwrap();
+        let db_path = root.join("library.db");
+        let cache_dir = root.join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE cached_tracks (
+                    bvid TEXT NOT NULL, cid INTEGER NOT NULL, title TEXT NOT NULL,
+                    part TEXT NOT NULL, artist TEXT NOT NULL, cover TEXT NOT NULL,
+                    duration INTEGER NOT NULL, quality_id INTEGER NOT NULL,
+                    size_bytes INTEGER NOT NULL, cached_at INTEGER NOT NULL,
+                    file_path TEXT NOT NULL, PRIMARY KEY (bvid, cid, quality_id)
+                );
+                INSERT INTO cached_tracks VALUES (
+                    'BV1old', 88, '老曲目', '第一P', '老UP', 'https://c', 200, 30280,
+                    2048, 1700000000000, 'C:/tmp/BV1old_88_30280.m4a'
+                );
+                CREATE TABLE play_history (
+                    bvid TEXT NOT NULL, cid INTEGER NOT NULL, title TEXT NOT NULL,
+                    part TEXT NOT NULL, artist TEXT NOT NULL, cover TEXT NOT NULL,
+                    duration INTEGER NOT NULL, played_at INTEGER NOT NULL,
+                    PRIMARY KEY (bvid, cid)
+                );
+                INSERT INTO play_history VALUES (
+                    'BV1old', 88, '老曲目', '第一P', '老UP', 'https://c', 200, 1700000500000
+                );",
+            )
+            .unwrap();
+        }
+
+        let db = LibraryDb::open_at(db_path).unwrap();
+        let tracks = db.get_cached_tracks(&cache_dir).unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].file_name, "BV1old_88_30280.m4a");
+        assert_eq!(tracks[0].artist, "老UP");
+
+        let history = db.get_play_history().unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].artist, "老UP");
+        assert_eq!(history[0].part, "第一P");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 搜索历史、播放历史裁剪、单条删除与索引prune必须准确生效。
+    #[test]
+    fn enforces_limits_prune_and_removals() {
+        let root = sandbox_dir("ops");
+        let db = LibraryDb::open_at(root.join("library.db")).unwrap();
+        let cache_dir = root.join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        // 搜索历史忽略空串、去重置顶、支持单条删除与清空
+        db.record_search("   ").unwrap();
+        db.record_search("关键词A").unwrap();
+        db.record_search("关键词B").unwrap();
+        db.record_search("关键词A").unwrap();
+        assert_eq!(db.get_search_history().unwrap(), vec!["关键词A", "关键词B"]);
+        assert!(db.remove_search_history("关键词A").unwrap());
+        assert_eq!(db.get_search_history().unwrap(), vec!["关键词B"]);
+        db.clear_search_history().unwrap();
+        assert!(db.get_search_history().unwrap().is_empty());
+
+        // 播放历史按(bvid, cid)去重
+        db.record_play_history(&PlayHistoryItem {
+            bvid: "BV1a".into(),
+            cid: 1,
+            page_index: 1,
+            title: "歌1".into(),
+            part: "P1".into(),
+            artist: "UP".into(),
+            cover: String::new(),
+            duration: 100,
+            played_at: 1_700_000_001_000,
+        })
+        .unwrap();
+        db.record_play_history(&PlayHistoryItem {
+            bvid: "BV1a".into(),
+            cid: 1,
+            page_index: 1,
+            title: "歌1-更新".into(),
+            part: "P1".into(),
+            artist: "UP".into(),
+            cover: String::new(),
+            duration: 100,
+            played_at: 1_700_000_002_000,
+        })
+        .unwrap();
+        let h = db.get_play_history().unwrap();
+        assert_eq!(h.len(), 1);
+        assert_eq!(h[0].title, "歌1-更新");
+
+        // 缓存索引非法路径必须拒绝，prune只保留存活文件
+        assert!(db
+            .record_cache_index(&CachedTrackItem {
+                file_name: "../evil.m4a".into(),
+                bvid: "BV1x".into(),
+                cid: 1,
+                page_index: 1,
+                title: "坏路径".into(),
+                part: String::new(),
+                artist: String::new(),
+                cover: String::new(),
+                duration: 10,
+                quality_id: 30280,
+                codec: "mp4a.40.2".into(),
+                bandwidth: 192_000,
+                size_bytes: 100,
+                cached_at: 1_700_000_000_000,
+                file_path: String::new(),
+            })
+            .is_err());
+
+        for name in ["keep.m4a", "gone.m4a"] {
+            db.record_cache_index(&CachedTrackItem {
+                file_name: name.into(),
+                bvid: "BV1ok".into(),
+                cid: if name == "keep.m4a" { 1 } else { 2 },
+                page_index: 1,
+                title: name.into(),
+                part: String::new(),
+                artist: String::new(),
+                cover: String::new(),
+                duration: 60,
+                quality_id: 30280,
+                codec: "mp4a.40.2".into(),
+                bandwidth: 192_000,
+                size_bytes: 100,
+                cached_at: 1_700_000_000_000,
+                file_path: String::new(),
+            })
+            .unwrap();
+        }
+        let pruned = db.prune_cached_tracks(&["keep.m4a".to_string()]).unwrap();
+        assert_eq!(pruned, 1);
+        let remaining = db.get_cached_tracks(&cache_dir).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].file_name, "keep.m4a");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
