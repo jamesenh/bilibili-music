@@ -1,7 +1,31 @@
 /**
  * 播放队列切歌与模式决策纯函数，不依赖 DOM、Pinia 或 Tauri，便于独立单测。
  */
-import type { PlayMode } from '@/types/music'
+import type { PlayMode, QueueItem, Video } from '@/types/music'
+
+/**
+ * 按本地歌单的顺序复制曲目，避免之后编辑歌单时改动正在播放的队列。
+ * @param tracks 曲库返回的单分 P 快照，同一视频可对应多首不同 cid 的歌曲。
+ * @returns 空歌单、无效分 P 或重复曲目返回空数组，避免跳过错误行后错播其他位置。
+ */
+export function createPlaylistQueue(tracks: Video[]): QueueItem[] {
+  const items: QueueItem[] = []
+  const seen = new Set<string>()
+  for (const video of tracks) {
+    const page = video.pages[0]
+    if (!video.bvid.trim() || video.pages.length !== 1 || !page ||
+      !Number.isSafeInteger(page.cid) || page.cid <= 0 ||
+      !Number.isSafeInteger(page.page) || page.page <= 0 ||
+      !Number.isSafeInteger(page.duration) || page.duration < 0) return []
+
+    const id = `${video.bvid}_${page.cid}`
+    if (seen.has(id)) return []
+    seen.add(id)
+    // 快照仅含被选中的一首，数组下标始终为 0，原始分 P 序号留给历史和缓存。
+    items.push({ id, video: { ...video, duration: page.duration, pages: [{ ...page }] }, pageIndex: 0 })
+  }
+  return items
+}
 
 /** 描述切歌后的下一步动作。 */
 export type NextTrackDecision =

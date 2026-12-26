@@ -1,8 +1,8 @@
 <script setup lang="ts">
-/** 曲目列表与首页最近播放共用行组件，依照分P标识高亮，保留点播、缓存与队列操作。 */
+/** 共用曲目行按分 P 高亮，本地歌单按行点播和排序，其他来源保留选集及缓存操作。 */
 import { ref, watch } from 'vue'
-import { Play, Plus, Download, ListMusic, Ellipsis, Trash2, AudioLines, Check } from 'lucide-vue-next'
-import type { Video } from '@/types/music'
+import { Play, Plus, ListPlus, Download, ListMusic, Ellipsis, Trash2, AudioLines, Check, ArrowUp, ArrowDown, ListMinus } from 'lucide-vue-next'
+import type { PlaylistDirection, Video } from '@/types/music'
 import { formatDuration } from '@/utils/format'
 import { usePlayerStore } from '@/stores/player'
 import Artwork from './Artwork.vue'
@@ -12,17 +12,33 @@ const props = defineProps<{
   compact?: boolean
   showDelete?: boolean
   downloadIntent?: boolean
+  /** 本机歌单每一行都是独立曲目，点播时保留整张歌单的顺序。 */
+  playlist?: boolean
+  /** 曲库正在修改顺序或移除歌曲，暂不允许继续提交。 */
+  editing?: boolean
 }>()
 const emit = defineEmits<{
   play: [video: Video, pageIndex?: number]
   'open-pages': [video: Video]
   'cache-all': [video: Video]
   'delete-item': [index: number]
+  /** 打开歌单选择器，未取得详情时由上层补全分 P。 */
+  'add-to-playlist': [video: Video]
+  /** 从歌单中指定的零起始行号开始播放。 */
+  'play-from': [index: number]
+  /** 调整歌单位置或移除关联，不删除缓存。 */
+  'edit-track': [video: Video, action: PlaylistDirection | 'remove']
 }>()
 const player = usePlayerStore()
 const menu = ref(-1)
 const added = ref(-1)
 watch(() => props.videos, () => { menu.value = -1; added.value = -1 })
+
+/** 普通行的首个分 P 下标固定为零，歌单使用整张列表内的行号。 */
+function playRow(video: Video, index: number): void {
+  if (props.playlist) emit('play-from', index)
+  else emit('play', video, 0)
+}
 
 /** 只有列表行与当前分P一致时才显示播放指示。 */
 function active(video: Video) {
@@ -46,8 +62,8 @@ function enqueue(video: Video, i: number) {
 <template>
   <div class="tracks" :class="{ compact }" @keydown.esc="menu = -1">
     <div v-for="(video, i) in videos" :key="[video.bvid, video.pages[0]?.cid, video.cachedQuality, i].join('-')"
-      class="track grid" :class="{ active: active(video) }" @dblclick="emit('play', video, 0)">
-      <button class="cover" :title="'播放 ' + title(video)" @click="emit('play', video, 0)" @dblclick.stop>
+      class="track grid" :class="{ active: active(video) }" @dblclick="playRow(video, i)">
+      <button class="cover" :title="'播放 ' + title(video)" @click="playRow(video, i)" @dblclick.stop>
         <Artwork name="tree" />
         <img v-if="video.pic" :key="video.pic" loading="lazy" :src="video.pic" alt="" referrerpolicy="no-referrer" @error="($event.target as HTMLImageElement).hidden = true" />
         <span v-if="active(video) && player.isPlaying" class="now"><AudioLines /></span>
@@ -59,7 +75,13 @@ function enqueue(video: Video, i: number) {
       </div>
       <div class="actions" @dblclick.stop>
         <button class="icon-btn" title="加入播放队列" @click="enqueue(video, i)"><Check v-if="added === i" class="text-bili-hot"/><Plus v-else /></button>
-        <template v-if="!compact">
+        <button class="icon-btn" title="添加到歌单" @click="emit('add-to-playlist', video)"><ListPlus /></button>
+        <template v-if="playlist">
+          <button class="icon-btn" title="上移" :disabled="editing || i === 0" @click="emit('edit-track', video, 'up')"><ArrowUp /></button>
+          <button class="icon-btn" title="下移" :disabled="editing || i === videos.length - 1" @click="emit('edit-track', video, 'down')"><ArrowDown /></button>
+          <button class="icon-btn remove" title="从歌单移除" :disabled="editing" @click="emit('edit-track', video, 'remove')"><ListMinus /></button>
+        </template>
+        <template v-else-if="!compact">
           <button v-if="!showDelete" class="icon-btn" title="查看选集/分P" @click="emit('open-pages', video)"><ListMusic /></button>
           <button v-if="!showDelete" class="icon-btn" :class="{ prominent: downloadIntent }" title="一键缓存整张合集" @click="emit('cache-all', video)">
             <Download /><span v-if="downloadIntent">缓存合集</span>
@@ -97,6 +119,7 @@ function enqueue(video: Video, i: number) {
 .active strong { color:var(--accent) }
 .time { color:#d7d5e3; text-align:right; padding-right:.7vw; font-variant-numeric:tabular-nums; }
 .actions { display:flex; gap:.65vw; position:relative; color:#dddae9; }
+.actions .remove:not(:disabled):hover { color:#ffa5b7; }
 .actions .prominent { display:flex; width:auto; font-size:.95em; gap:6px; color:var(--accent); padding:0 8px; }
 .track-menu { display:grid; gap:2px; position:absolute; right:0; bottom:100%; width:max-content; background:#21212f; border:1px solid #383746; border-radius:12px; padding:5px; z-index:11; box-shadow:0 8px 30px #0006 }
 .track-menu button { display:flex; align-items:center; gap:8px; padding:8px 14px; border-radius:7px; }

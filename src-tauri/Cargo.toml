@@ -27,3 +27,7 @@ dirs = "5"
 anyhow = "1"
 futures-util = "0.3"
 urlencoding = "2.1"
+
+# 仅在支持后台窗口恢复的平台启用 Tauri 已锁定的托盘功能，避免改变 Linux 的系统库要求。
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+tauri = { version = "2", features = ["protocol-asset", "tray-icon"] }

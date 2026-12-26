@@ -1,10 +1,15 @@
 <script setup lang="ts">
 /** 展示播放队列与行操作，复用共享播放状态。 */
 import Artwork from './Artwork.vue'
-import { X, Trash2, Music2, AudioLines } from 'lucide-vue-next'
+import { X, Trash2, Music2, AudioLines, ListPlus } from 'lucide-vue-next'
 import { usePlayerStore } from '@/stores/player'
 import { formatDuration } from '@/utils/format'
-import type { QueueItem } from '@/types/music'
+import type { QueueItem, Video } from '@/types/music'
+
+const emit = defineEmits<{
+  /** 已有详情时按队列行正在展示的分 P 添加，否则先由主窗口补全详情。 */
+  'add-to-playlist': [video: Video, cid?: number]
+}>()
 
 const player = usePlayerStore()
 
@@ -107,6 +112,13 @@ function removeItem(e: Event, index: number) {
           <span class="text-[.86em] tabular-nums text-neutral-400 group-hover:hidden group-focus-within:hidden">
             {{ formatDuration(displayedPage(item, index)?.duration || item.video.duration || 0) }}
           </span>
+          <button
+            class="hidden group-hover:block group-focus-within:block text-neutral-400 hover:text-white p-1"
+            title="添加到歌单"
+            @click.stop="emit('add-to-playlist', item.video, displayedPage(item, index)?.cid)"
+          >
+            <ListPlus class="w-4 h-4" />
+          </button>
           <button
             class="hidden group-hover:block group-focus-within:block text-neutral-400 hover:text-white p-1"
             title="移除"

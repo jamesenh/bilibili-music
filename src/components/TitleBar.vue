@@ -1,11 +1,10 @@
 <script setup lang="ts">
-/** 展示持久化搜索历史下拉与无边框桌面窗口控制，桌面操作统一走桥接层。 */
-import Artwork from './Artwork.vue'
-import { usePlayerStore } from '@/stores/player'
+/** 展示搜索历史、键盘快捷键和无边框窗口控制，桌面操作统一走桥接层。 */
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import {
   Search,
   History,
+  Keyboard,
   X,
   Minus,
   Square,
@@ -15,6 +14,11 @@ import {
   ChevronDown,
   Trash2,
 } from 'lucide-vue-next'
+import Artwork from './Artwork.vue'
+import ShortcutDialog from './ShortcutDialog.vue'
+import { usePlayerStore } from '@/stores/player'
+import type { TrayPlatform } from '@/types/music'
+import { isSearchShortcut } from '@/utils/playbackShortcuts'
 import {
   apiWindowMinimize,
   apiWindowToggleMaximize,
@@ -23,6 +27,8 @@ import {
 } from '@/services/tauriBridge'
 
 const props = defineProps<{
+  /** 根据实际可用的系统入口提示留存方式，托盘初始化失败时仍直接关闭。 */
+  trayPlatform: TrayPlatform
   query: string
   canBack: boolean
   canForward: boolean
@@ -32,6 +38,8 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
+  /** 按住 Shift 关闭时直接请求退出，绕过窗口的后台留存。 */
+  (e: 'exit'): void
   (e: 'search', query: string): void
   (e: 'travel', direction: -1 | 1): void
   (e: 'remove-history', keyword: string): void
@@ -44,16 +52,32 @@ const searchQuery = ref(props.query)
 const input = ref<HTMLInputElement>()
 watch(() => props.query, query => { searchQuery.value = query })
 
-/** 在普通页面用Ctrl+K快速选中搜索词，模态框打开时保留其键盘焦点。 */
-function focusSearch(event: KeyboardEvent) {
-  if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'k') return
+/** 搜索框和帮助显示当前平台惯用的修饰键，实际两种组合都可使用。 */
+const modifier = navigator.platform.startsWith('Mac') ? '⌘' : 'Ctrl'
+/** 关闭后卸载对话框，避免隐藏的 dialog 继续拦截快捷键。 */
+const shortcutsOpen = ref(false)
+
+/** 标题栏按钮和问号快捷键共享帮助入口，保留底层队列状态。 */
+function openShortcuts(): void {
+  shortcutsOpen.value = true
+}
+
+/** 在普通页面用 Ctrl 或 ⌘ 加 K 快速选中搜索词，模态框打开时保留其键盘焦点。 */
+function focusSearch(event: KeyboardEvent): void {
+  if (!isSearchShortcut(event)) return
   if (document.querySelector('[role="dialog"]')) return
   event.preventDefault()
+  openSearch()
+}
+
+/** 空歌单的搜索入口与键盘快捷键复用同一个输入框，避免另建搜索页。 */
+function openSearch(): void {
   player.isQueueOpen = false
   input.value?.focus()
   input.value?.select()
   isFocus.value = true
 }
+defineExpose({ openSearch, openShortcuts })
 const isFocus = ref(false)
 
 // 搜索历史联想（按包含匹配过滤，最多显示 8 条）
@@ -114,10 +138,18 @@ async function toggleMaximizeWindow() {
   window.setTimeout(checkMaximized, 100)
 }
 
-/** 经桥接层请求关闭桌面窗口。 */
-async function closeWindow() {
+/** 说明关闭后可从何处恢复主窗口，并提供无需查找托盘的退出方式。 */
+const closeTitle = computed(() => {
+  if (!props.trayPlatform) return '关闭'
+  const location = props.trayPlatform === 'macos' ? '菜单栏' : '系统托盘'
+  return `隐藏到${location}，按住 Shift 点击退出`
+})
+
+/** 常规关闭交给系统窗口事件，按住 Shift 则由主窗口保存位置并退出。 */
+async function closeWindow(event: MouseEvent): Promise<void> {
+  if (event.shiftKey) return emit('exit')
   await player.flushPreferences()
-  await apiWindowClose()
+  await apiWindowClose().catch(() => { player.lastError = '无法关闭主窗口' })
 }
 
 /** 标题栏空白区域双击时切换最大化状态。 */
@@ -151,7 +183,7 @@ onUnmounted(() => {
         @focus="isFocus = true" @input="isFocus = true" @blur="handleInputBlur"
         @keydown.enter="!$event.isComposing && submitSearch()" @keydown.esc="input?.blur()" />
       <button v-if="searchQuery" class="icon-btn" title="清除搜索词" @mousedown.prevent @click="searchQuery = ''; input?.focus(); isFocus = true"><X /></button>
-      <kbd v-else>Ctrl K</kbd>
+      <kbd v-else>{{ modifier }} K</kbd>
 
       <!-- 搜索历史下拉框 -->
       <div
@@ -192,6 +224,8 @@ onUnmounted(() => {
     </div>
 
     <div class="spacer" data-tauri-drag-region></div>
+    <button class="icon-btn shortcuts" title="键盘快捷键（?）" aria-label="键盘快捷键"
+      aria-haspopup="dialog" @click="openShortcuts"><Keyboard /></button>
     <button class="user" title="账号管理" @click="emit('open-account')">
       <span class="avatar">
         <img v-if="userAvatar" :src="userAvatar" alt="" referrerpolicy="no-referrer" />
@@ -205,9 +239,10 @@ onUnmounted(() => {
       <button :title="isMaximized ? '向下还原' : '最大化'" @click="toggleMaximizeWindow">
         <Copy v-if="isMaximized" /><Square v-else />
       </button>
-      <button title="关闭" @click="closeWindow"><X /></button>
+      <button :title="closeTitle" @click="closeWindow"><X /></button>
     </div>
   </header>
+  <ShortcutDialog v-if="shortcutsOpen" :modifier="modifier" :tray-platform="trayPlatform" @close="shortcutsOpen = false" />
 </template>
 
 <style scoped>
@@ -217,7 +252,9 @@ onUnmounted(() => {
 .travel button:disabled { opacity:.7; }
 .travel button { width:clamp(28px,2.45vw,46px); }
 .spacer { height:100%; flex:1; min-width:2vw; }
-.searchbox { position:relative; width:50%; max-width:800px; height:clamp(36px,3.03vw,56px); gap:.85vw; border:1px solid #3c3c4c; border-radius:clamp(9px,.91vw,16px); background:#20212d; padding:0 .84vw 0 1.1vw; }
+/* 最小窗口下优先收缩搜索框，保留快捷键入口和右侧窗口控制的点击区域。 */
+.shortcuts { flex:none; margin-right:1.2vw; color:#d5d4e1; }
+.searchbox { position:relative; min-width:0; width:50%; max-width:800px; height:clamp(36px,3.03vw,56px); gap:.85vw; border:1px solid #3c3c4c; border-radius:clamp(9px,.91vw,16px); background:#20212d; padding:0 .84vw 0 1.1vw; }
 .searchbox:focus-within { border-color:#9782ce }
 .searchbox > svg { width:var(--icon); height:var(--icon); color:#ebeaf4; flex:none }
 .searchbox input { flex:1; min-width:0; outline:none; font-size:clamp(14px,1.26vw,22px); background:transparent; user-select:text; }

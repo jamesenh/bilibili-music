@@ -1,7 +1,13 @@
 <script setup lang="ts">
 /** 组装桌面视图与弹窗，通过桥接层加载列表，通过播放仓库转发点播与缓存操作。 */
-import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
-import { home, travel, visit, type LocationEntry } from '@/utils/navigation'
+import { ref, computed, reactive, onMounted, onUnmounted, watch } from 'vue'
+import { ACCOUNT_CHECK_INTERVAL, useAccount } from '@/composables/useAccount'
+import { useFavFolders } from '@/composables/useFavFolders'
+import { usePlaylists } from '@/composables/usePlaylists'
+import { usePlaybackControls } from '@/composables/usePlaybackControls'
+import { findVisibleFav } from '@/utils/favFolders'
+import { forgetPlaylist, home, retainVisibleFavs, travel, visit, type LocationEntry } from '@/utils/navigation'
+import { playlistTracks, withPlaylistQualities } from '@/utils/playlists'
 import Discovery from '@/components/Discovery.vue'
 import DownloadPanel from '@/components/DownloadPanel.vue'
 import TitleBar from '@/components/TitleBar.vue'
@@ -10,10 +16,13 @@ import TrackTable from '@/components/TrackTable.vue'
 import PlayerBar from '@/components/PlayerBar.vue'
 import QueueDrawer from '@/components/QueueDrawer.vue'
 import PageSelectModal from '@/components/PageSelectModal.vue'
+import FavFolderDialog from '@/components/FavFolderDialog.vue'
+import PlaylistDialog from '@/components/PlaylistDialog.vue'
+import PlaylistPage from '@/components/PlaylistPage.vue'
 import AccountModal from '@/components/AccountModal.vue'
 import { usePlayerStore } from '@/stores/player'
 import { MOCK_VIDEOS } from '@/stores/mockData'
-import type { DownloadTask, TaskAction, Video, CachedTrackItem, PlayHistoryItem, FavFolder, UserInfo } from '@/types/music'
+import type { DownloadTask, TaskAction, Video, CachedTrackItem, PlayHistoryItem } from '@/types/music'
 import {
   apiSearch,
   apiExportLogs,
@@ -30,9 +39,6 @@ import {
   apiGetSearchHistory,
   apiRemoveSearchHistory,
   apiClearSearchHistory,
-  apiGetUserInfo,
-  apiGetSessionPath,
-  apiGetUserFavFolders,
   apiGetFavResources,
   isTauri,
 } from '@/services/tauriBridge'
@@ -51,7 +57,11 @@ import { formatSize } from '@/utils/format'
 
 const player = usePlayerStore()
 
-// 视图导航：discover | cache | history | fav-{id}
+/** 入口聚焦复用已有的主窗口搜索框。 */
+const titleBar = ref<InstanceType<typeof TitleBar>>()
+/** 窗口快捷键、系统菜单和媒体按键均控制当前播放器。 */
+const { trayPlatform, exit } = usePlaybackControls(player, () => titleBar.value?.openShortcuts())
+// 视图导航：discover | cache | history | fav-{id} | playlist-{id}
 const currentNav = ref('discover')
 const routeStack = ref(home())
 const content = ref<HTMLElement>()
@@ -60,8 +70,17 @@ let viewGeneration = 0
 let pageGeneration = 0
 
 /** 统一处理主视图切换，清理上一页加载状态并隔离旧异步结果。 */
-function navigate(entry: LocationEntry, remember: boolean) {
+function navigate(entry: LocationEntry, remember: boolean): number {
   if (remember) visit(routeStack.value, entry)
+  closePages()
+  playlists.show(null)
+  void playlists.open(entry.nav.startsWith('playlist-') ? Number(entry.nav.slice('playlist-'.length)) : null)
+  // 离开收藏夹时立即释放旧内容，避免隐藏当前项或切换列表时沿用上一次的分页数据。
+  if (currentNav.value.startsWith('fav-')) {
+    favFolderVideos.value = []
+    favPage.value = 1
+    favHasMore.value = false
+  }
   currentNav.value = entry.nav
   currentQuery.value = entry.query
   searchIntent.value = entry.intent
@@ -73,9 +92,13 @@ function navigate(entry: LocationEntry, remember: boolean) {
 }
 
 /** 访问已有记录时复用原搜索或曲库加载逻辑，避免再次压入访问历史。 */
-function handleTravel(step: -1 | 1) {
+function handleTravel(step: -1 | 1): void {
   const target = travel(routeStack.value, step)
-  if (!target) return
+  if (target) restorePage(target)
+}
+
+/** 隐藏收藏夹、删除歌单与前后退都恢复原有页面，保留搜索意图且不追加新记录。 */
+function restorePage(target: LocationEntry): void {
   if (target.query) void handleSearch(target.query, target.intent, false)
   else void handleNavChange(target.nav, false)
 }
@@ -93,15 +116,19 @@ const noticeMsg = ref('')
 const noticeKind = ref<'info' | 'error'>('info')
 let noticeTimer: number | null = null
 
-// 账号与会话状态
-const userInfo = ref<UserInfo | null>(null)
-const sessionPath = ref('')
-const favFolders = ref<FavFolder[]>([])
+/** 账号检测与会话变更共用同一来源，收藏夹只跟随已验证的身份。 */
+const account = reactive(useAccount())
+/** 后台只读检测定时器，主窗口销毁时停止。 */
+let accountTimer: number | undefined
+/** 完整收藏夹只用于编辑，本机可见列表同时控制侧栏和导航。 */
+const favorites = reactive(useFavFolders())
 
 // 模态弹层
 const isAccountOpen = ref(false)
 const isPageModalOpen = ref(false)
 const isLoadingPages = ref(false)
+/** 选集弹窗可用于点播或选择加入歌单的分 P，二者互斥。 */
+const addingPages = ref(false)
 const selectedVideoForPages = ref<Video | null>(null)
 
 // 歌曲数据（桌面容器初始为空等待真实搜索；仅浏览器预览使用演示数据）
@@ -110,8 +137,8 @@ const cachedTracks = ref<CachedTrackItem[]>([])
 const cachedTotalSize = ref(0)
 const historyItems = ref<PlayHistoryItem[]>([])
 const favFolderVideos = ref<Video[]>([])
-const currentFavId = ref<number>(0)
-const currentFavTitle = ref('B站云端歌单')
+/** 公开和私密收藏夹共用当前账号的可见列表，隐藏或登出后立即停止翻页。 */
+const currentFav = computed(() => findVisibleFav(favorites.visible, currentNav.value))
 const favPage = ref(1)
 const favHasMore = ref(false)
 
@@ -179,6 +206,15 @@ function historyItemToVideo(h: PlayHistoryItem): Video {
 
 const cachedVideos = computed(() => cachedTracks.value.map(cachedItemToVideo))
 const historyVideos = computed(() => historyItems.value.map(historyItemToVideo))
+
+/** 本地歌单与账号收藏夹分开管理，删除后同时清理前后退中的入口。 */
+const playlists = reactive(usePlaylists(
+  showNotice,
+  id => { void handleNavChange('playlist-' + id) },
+  id => restorePage(forgetPlaylist(routeStack.value, id)),
+))
+/** 只给当前歌单匹配本机已有音质，播放时无需先补全整张合集。 */
+const playlistVideos = computed(() => withPlaylistQualities(playlists.tracks, cachedTracks.value))
 
 /** 刷新持久化的搜索历史列表。 */
 async function refreshSearchHistory() {
@@ -318,33 +354,24 @@ async function handleClearHistory() {
   }
 }
 
-/** 刷新当前账号可读取的收藏夹列表。 */
-async function refreshFavFolders() {
-  try {
-    favFolders.value = await apiGetUserFavFolders()
-  } catch (e) {
-    showNotice('获取收藏夹列表失败', 'error')
-  }
-}
+/** 隐藏当前收藏夹时回到最近的有效页面，其他页面只清理历史，不打断播放或重新加载。 */
+watch(() => favorites.visible, folders => {
+  const target = retainVisibleFavs(routeStack.value, folders.map(folder => folder.id))
+  if (currentNav.value.startsWith('fav-') && !currentFav.value) restorePage(target)
+})
 
-/** 根据导航选择刷新对应列表，收藏夹内容按第一页加载。 */
-async function handleNavChange(nav: string, remember = true) {
+/** 只为当前账号可见的收藏夹请求内容，避免历史记录重新打开已隐藏或其他账号的条目。 */
+async function handleNavChange(nav: string, remember = true): Promise<void> {
+  if (nav.startsWith('fav-') && !findVisibleFav(favorites.visible, nav)) return
   const generation = navigate({ nav, query: '' }, remember)
   if (nav === 'cache') {
     await Promise.all([refreshCacheList(), refreshDownloads()])
   } else if (nav === 'history' || nav === 'discover') {
     await refreshHistoryList()
-  } else if (nav.startsWith('fav-')) {
-    const folderId = parseInt(nav.replace('fav-', ''), 10)
-    currentFavId.value = folderId
-    favPage.value = 1
-    const folder = favFolders.value.find((f) => f.id === folderId)
-    if (folder) {
-      currentFavTitle.value = folder.title
-    }
+  } else if (currentFav.value) {
     isSearching.value = true
     try {
-      const pageRes = await apiGetFavResources(folderId, 1)
+      const pageRes = await apiGetFavResources(currentFav.value.id, 1)
       if (generation !== viewGeneration) return
       favFolderVideos.value = pageRes.videos
       favHasMore.value = pageRes.hasMore
@@ -359,14 +386,15 @@ async function handleNavChange(nav: string, remember = true) {
   }
 }
 
-/** 加载当前收藏夹的下一页条目。 */
-async function handleLoadMoreFav() {
-  if (isLoadingMore.value || !currentFavId.value || !favHasMore.value) return
+/** 仅为当前账号仍可见的收藏夹加载下一页，离开页面后丢弃迟到结果。 */
+async function handleLoadMoreFav(): Promise<void> {
+  const folder = currentFav.value
+  if (isLoadingMore.value || !folder || !favHasMore.value) return
   const generation = viewGeneration
   isLoadingMore.value = true
   try {
     const nextPage = favPage.value + 1
-    const pageRes = await apiGetFavResources(currentFavId.value, nextPage)
+    const pageRes = await apiGetFavResources(folder.id, nextPage)
     if (generation !== viewGeneration) return
     const seen = new Set(favFolderVideos.value.map((v) => v.bvid))
     for (const v of pageRes.videos) {
@@ -389,23 +417,52 @@ function handlePlay(video: Video, pageIndex = 0) {
   void player.playVideo(video, pageIndex)
 }
 
-/** 打开分P选择器；若视频尚未加载分P列表则自动请求详情补齐。 */
-async function handleOpenPages(video: Video | null | undefined) {
+/** 关闭或切页时使未完成的详情请求失效，避免旧结果打开新的歌单弹窗。 */
+function closePages(): void {
+  pageGeneration++
+  isPageModalOpen.value = false
+  isLoadingPages.value = false
+  selectedVideoForPages.value = null
+}
+
+/** 已经指定 cid 的来源直接保存该曲，未指定的合集先选分 P，绝不默认首 P。 */
+function handleAdd(video: Video, cid?: number): void {
+  if (cid === undefined && video.pages.length !== 1) {
+    void handleOpenPages(video, true)
+    return
+  }
+  choosePlaylist(video, cid === undefined ? undefined : new Set([cid]))
+}
+
+/** 捕获点击时的分 P 快照，保存期间切歌不会改变待添加内容。 */
+function choosePlaylist(video: Video, cids?: ReadonlySet<number>): void {
+  const tracks = playlistTracks(video, cids)
+  closePages()
+  if (!tracks.length) return showNotice('没有可添加的分 P，请重新选择', 'error')
+  dismissNotice()
+  playlists.show({ kind: 'add', tracks })
+}
+
+/** 选集选择器复用详情接口，单曲添加时跳过多选，已有历史和缓存行添加时无需联网。 */
+async function handleOpenPages(video: Video | null | undefined, adding = false): Promise<void> {
   if (!video) return
   const generation = ++pageGeneration
+  addingPages.value = adding
   isLoadingPages.value = false
   selectedVideoForPages.value = video
   isPageModalOpen.value = true
 
   // 历史行只包含当时播放的一个分P，打开选集时需要取回完整列表。
-  if (!video.pages?.length || (video.aid === 0 && !video.cachedQuality)) {
+  if (!video.pages?.length || (!adding && video.aid === 0 && !video.cachedQuality)) {
     isLoadingPages.value = true
     try {
       const detailed = await apiGetVideoDetail(video.bvid)
-      if (generation === pageGeneration) selectedVideoForPages.value = detailed
+      if (generation !== pageGeneration) return
+      if (adding && detailed.pages.length <= 1) return choosePlaylist(detailed)
+      selectedVideoForPages.value = detailed
     } catch (err) {
       if (generation !== pageGeneration) return
-      isPageModalOpen.value = false
+      closePages()
       showNotice(typeof err === 'string' ? err : '加载分P列表失败', 'error')
     } finally {
       if (generation === pageGeneration) isLoadingPages.value = false
@@ -414,10 +471,10 @@ async function handleOpenPages(video: Video | null | undefined) {
 }
 
 /** 播放弹窗选中的分P并关闭选择器。 */
-function handleSelectPage(pageIndex: number) {
+function handleSelectPage(pageIndex: number): void {
   if (selectedVideoForPages.value) {
     void player.playVideo(selectedVideoForPages.value, pageIndex)
-    isPageModalOpen.value = false
+    closePages()
   }
 }
 
@@ -466,6 +523,12 @@ async function refreshDownloads() {
 }
 
 onUnmounted(() => {
+  closePages()
+  void playlists.open(null)
+  window.clearInterval(accountTimer)
+  account.invalidateCheck()
+  account.dismiss()
+  void favorites.setAccount()
   taskGeneration++
   window.clearTimeout(taskTimer)
   window.clearTimeout(noticeTimer ?? undefined)
@@ -496,22 +559,37 @@ async function handleCacheAll(video: Video) {
   }
 }
 
-/** 更新账号展示信息并刷新收藏夹。 */
-function handleLoginSuccess(user: UserInfo) {
-  userInfo.value = user
-  showNotice(`欢迎回来，${user.uname}`)
-  void refreshFavFolders()
-}
-
-/** 清空账号与收藏夹展示，必要时回到发现页面。 */
-function handleLogoutSuccess() {
-  userInfo.value = null
-  favFolders.value = []
-  showNotice('已退出登录并清除本地会话')
+/** 身份改变后清理原账号的导航记录，保留当前本地页面和播放状态。 */
+function resetAccountNavigation(): void {
   routeStack.value = home()
-  favFolderVideos.value = []
   if (currentNav.value.startsWith('fav-')) void handleNavChange('discover', false)
   else visit(routeStack.value, { nav: currentNav.value, query: currentQuery.value, intent: searchIntent.value })
+}
+
+/** 切换、过期或登出时同步卸载编辑器，避免新账号误用旧名单。 */
+watch(() => account.user?.mid, (mid, previous) => {
+  if (previous) resetAccountNavigation()
+  void favorites.setAccount(mid)
+}, { flush: 'sync' })
+
+/** 关闭弹窗不干预系统浏览器，写入或删除会话期间需等待结果。 */
+function closeAccount(): void {
+  if (account.operation === 'saving' || account.operation === 'logout') return
+  isAccountOpen.value = false
+  account.dismiss()
+}
+
+/** 仅在用户手动导入或退出成功后刷新主界面，打开网页不改变当前身份。 */
+async function changeAccount(action: 'saving' | 'logout', cookie?: string): Promise<void> {
+  const previous = account.user?.mid
+  if (!await account.change(action, cookie)) return
+  closeAccount()
+  if (action === 'logout') {
+    showNotice('已退出登录并清除本地会话')
+  } else {
+    if (previous === account.user?.mid) void favorites.refresh()
+    showNotice(`已登录，${account.user?.uname || 'B 站用户'}`)
+  }
 }
 
 // 播放下载产生新缓存文件时自动刷新侧栏缓存大小
@@ -533,7 +611,7 @@ watch(
       if (playing) {
         mockTimer = window.setInterval(() => {
           if (player.currentTime >= player.duration) {
-            player.nextTrack()
+            player.onTrackEnded()
           } else {
             player.currentTime += 1
           }
@@ -547,13 +625,12 @@ watch(
 )
 
 /** 退出最近打开的浮层，不影响音频播放。 */
-function dismissLayer(event: KeyboardEvent) {
+function dismissLayer(event: KeyboardEvent): void {
   if (event.key !== 'Escape' || event.defaultPrevented) return
-  if (isPageModalOpen.value) {
-    isPageModalOpen.value = false
-    pageGeneration++
-  }
-  else if (isAccountOpen.value) isAccountOpen.value = false
+  // 原生对话框由 cancel 事件关闭，避免 Escape 同时关闭底层队列。
+  if (playlists.dialog || favorites.editing) return
+  if (isPageModalOpen.value) closePages()
+  else if (isAccountOpen.value) closeAccount()
   else if (player.isQueueOpen) player.isQueueOpen = false
   else dismissNotice()
 }
@@ -562,21 +639,18 @@ watch(() => player.lastHistoryUpdatedAt, () => { void refreshHistoryList() })
 
 onMounted(async () => {
   window.addEventListener('keydown', dismissLayer)
+  void playlists.refresh()
+  // 桌面启动时先并行加载路径和登录状态，离线不阻塞本地列表和播放器初始化。
+  if (isTauri()) {
+    void account.loadPath()
+    void account.check()
+    accountTimer = window.setInterval(account.recheck, ACCOUNT_CHECK_INTERVAL)
+  }
   await player.initPreferences()
   void refreshHistoryList()
   void refreshDownloads()
-  // 本地列表和会话路径不依赖账号接口，即使离线也应能即时读取。
   void refreshCacheList()
   void refreshSearchHistory()
-  try {
-    sessionPath.value = await apiGetSessionPath()
-    userInfo.value = await apiGetUserInfo()
-    if (userInfo.value?.isLogin) {
-      await refreshFavFolders()
-    }
-  } catch (e) {
-    console.error('加载用户信息失败', e)
-  }
 
   // 仅浏览器非 Tauri 预览环境预填首曲演示数据
   if (!isTauri() && searchVideos.value.length > 0) {
@@ -591,12 +665,15 @@ onMounted(async () => {
   <div class="music-shell">
     <!-- 顶部标题栏（支持原生无边框拖拽移动与窗口控制） -->
     <TitleBar
+      ref="titleBar"
+      :tray-platform="trayPlatform"
+      @exit="exit"
       :query="currentQuery"
       :can-back="routeStack.index > 0"
       :can-forward="routeStack.index < routeStack.entries.length - 1"
       @travel="handleTravel"
-      :user-name="userInfo?.uname"
-      :user-avatar="userInfo?.avatar"
+      :user-name="account.title"
+      :user-avatar="account.user?.avatar"
       :search-history="searchHistory"
       @search="handleSearch"
       @remove-history="handleRemoveSearchHistory"
@@ -633,13 +710,21 @@ onMounted(async () => {
       <!-- 左侧边栏 -->
       <Sidebar
         :current-nav="currentNav"
-        :fav-folders="favFolders"
-        :logged-in="!!userInfo?.isLogin"
+        :playlists="playlists.lists"
+        :playlist-error="playlists.listError"
+        @create-playlist="playlists.show({ kind: 'create' })"
+        @refresh-playlists="playlists.refresh"
+        :fav-folders="favorites.visible"
+        :has-fav-folders="favorites.folders.length > 0"
+        :fav-loading="favorites.loading"
+        :fav-error="favorites.loadError"
+        :logged-in="!!account.user"
         :active-tasks="downloads.filter(t => t.state === 'running' || t.state === 'pending').length"
         @open-account="isAccountOpen = true"
         :cached-size-str="formatSize(cachedTotalSize)"
         @change-nav="handleNavChange"
-        @refresh-favs="refreshFavFolders"
+        @refresh-favs="favorites.refresh"
+        @edit-favs="favorites.edit"
         @open-logs="openFolder(true)"
         @export-logs="exportLogs"
       />
@@ -647,6 +732,7 @@ onMounted(async () => {
       <!-- 中间内容滚动区 -->
       <main class="workspace" ref="content">
         <Discovery v-if="currentNav === 'discover' && !currentQuery" :recent="historyVideos"
+          @add-to-playlist="handleAdd"
           @search="handleSearch" @history="handleNavChange('history')" @play="handlePlay"
           @pages="handleOpenPages" @cache="handleCacheAll" />
         <div v-else-if="currentNav === 'discover'" class="library-page">
@@ -676,6 +762,7 @@ onMounted(async () => {
             <TrackTable
               :download-intent="searchIntent === 'download'"
               :videos="searchVideos"
+              @add-to-playlist="handleAdd"
               @play="handlePlay"
               @open-pages="handleOpenPages"
               @cache-all="handleCacheAll"
@@ -691,6 +778,13 @@ onMounted(async () => {
             </div>
           </div>
         </div>
+
+        <!-- 自定义歌单只播放用户已选的分 P，编辑不改变播放中的队列。 -->
+        <PlaylistPage v-else-if="playlists.current" :list="playlists.current" :tracks="playlistVideos"
+          :loading="playlists.loading" :error="playlists.loadError" :busy="playlists.busy"
+          @play="player.playPlaylist(playlistVideos, $event)" @edit="playlists.edit" @add="handleAdd"
+          @manage="(kind, list) => playlists.show({ kind, list })"
+          @retry="handleNavChange(currentNav, false)" @search="titleBar?.openSearch()" />
 
         <!-- 本地缓存页 -->
         <div v-else-if="currentNav === 'cache'" class="library-page">
@@ -724,6 +818,7 @@ onMounted(async () => {
           <TrackTable
             v-else
             :videos="cachedVideos"
+            @add-to-playlist="handleAdd"
             :show-delete="true"
             @play="handlePlay"
             @open-pages="handleOpenPages"
@@ -755,6 +850,7 @@ onMounted(async () => {
           <TrackTable
             v-else
             :videos="historyVideos"
+            @add-to-playlist="handleAdd"
             @play="handlePlay"
             @open-pages="handleOpenPages"
             @cache-all="handleCacheAll"
@@ -766,7 +862,7 @@ onMounted(async () => {
           <div class="flex items-center justify-between pb-3 border-b border-surface-border">
             <div class="flex items-center gap-2">
               <FolderHeart class="w-5 h-5 text-bili-hot" />
-              <h1 class="text-base font-bold text-white truncate" :title="currentFavTitle">{{ currentFavTitle }}</h1>
+              <h1 class="text-base font-bold text-white truncate" :title="currentFav?.title">{{ currentFav?.title || '未命名收藏夹' }}</h1>
             </div>
             <span class="text-xs text-neutral-400">已加载 {{ favFolderVideos.length }} 首歌曲</span>
           </div>
@@ -778,6 +874,7 @@ onMounted(async () => {
             <p v-if="!favFolderVideos.length" class="py-16 text-center">收藏夹中暂无可播放的内容</p>
             <TrackTable v-else
               :videos="favFolderVideos"
+              @add-to-playlist="handleAdd"
               @play="handlePlay"
               @open-pages="handleOpenPages"
               @cache-all="handleCacheAll"
@@ -797,29 +894,48 @@ onMounted(async () => {
 
       <!-- 播放队列抽屉面板 -->
       <button v-if="player.isQueueOpen" class="queue-shade" aria-label="收起播放队列" @click="player.isQueueOpen = false"></button>
-      <QueueDrawer />
+      <QueueDrawer @add-to-playlist="handleAdd" />
     </div>
 
     <!-- 底部吸底播放条 -->
-    <PlayerBar @open-pages="handleOpenPages(player.currentVideo)" />
+    <PlayerBar @open-pages="handleOpenPages(player.currentVideo)"
+      @add-to-playlist="player.currentVideo && handleAdd(player.currentVideo, player.currentPage?.cid)" />
+
+    <FavFolderDialog v-if="favorites.editing" :folders="favorites.folders" :visible="favorites.visible"
+      :saving="favorites.saving" :error="favorites.saveError" @close="favorites.cancel" @save="favorites.save" />
+
+    <PlaylistDialog v-if="playlists.dialog" :request="playlists.dialog" :lists="playlists.lists"
+      :busy="playlists.busy" :error="playlists.dialogError" :preview="!isTauri()"
+      @close="playlists.show(null)" @submit="playlists.submit" />
 
     <!-- 多P选择弹窗 -->
     <PageSelectModal
       :video="selectedVideoForPages"
       :is-open="isPageModalOpen"
       :loading="isLoadingPages"
-      @close="isPageModalOpen = false; pageGeneration++"
+      :adding="addingPages"
+      @close="closePages"
+      @add-pages="selectedVideoForPages && choosePlaylist(selectedVideoForPages, $event)"
       @select-page="handleSelectPage"
     />
 
     <!-- 账号登录弹窗 -->
     <AccountModal
       :is-open="isAccountOpen"
-      :user-info="userInfo"
-      :session-path="sessionPath"
-      @close="isAccountOpen = false"
-      @login-success="handleLoginSuccess"
-      @logout-success="handleLogoutSuccess"
+      :user-info="account.user"
+      :session-path="account.sessionPath"
+      :status="account.status"
+      :checking="account.checking"
+      :checked-at="account.checkedAt"
+      :operation="account.operation"
+      :browser-opened="account.browserOpened"
+      :error-msg="account.errorMsg"
+      :desktop="isTauri()"
+      @close="closeAccount"
+      @browser="account.openBrowser"
+      @check="account.check(true)"
+      @save="changeAccount('saving', $event)"
+      @logout="changeAccount('logout')"
     />
   </div>
 </template>

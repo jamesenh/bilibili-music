@@ -382,29 +382,21 @@ pub fn pick_audio_track(
         .max_by(|a, b| a.bandwidth.cmp(&b.bandwidth).then_with(|| a.id.cmp(&b.id)))
 }
 
-/// 解析 `/x/web-interface/nav` 响应；未登录错误码 `-101` 视作正常未登录状态。
+/// 解析 `/x/web-interface/nav` 响应，仅将 `-101` 或成功响应中的 `isLogin=false` 视作未登录。
 ///
 /// # Errors
-/// 返回非 `0` 且非 `-101` 的异常业务错误码时返回错误。
+/// 业务码异常、登录标志缺失或已登录却缺少有效账号标识时返回错误，避免误判会话失效或覆盖原账号。
 pub fn parse_nav(root: &Value) -> Result<UserInfo> {
-    let code = root.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
-    if code == -101 {
-        return Ok(UserInfo {
-            is_login: false,
-            uname: String::new(),
-            mid: 0,
-            avatar: String::new(),
-        });
-    }
-    if code != 0 {
-        check_api_code(root, "查询登录状态")?;
-    }
-
-    let data = root.get("data");
-    let is_login = data
-        .and_then(|d| d.get("isLogin"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let data = &root["data"];
+    let is_login = match root.get("code").and_then(Value::as_i64) {
+        Some(-101) => false,
+        Some(0) => data
+            .get("isLogin")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| anyhow!("账号状态响应缺少有效的登录标志"))?,
+        // 账号接口的错误消息可能包含请求信息，不将原文传递给调用方。
+        _ => return Err(anyhow!("账号状态接口返回异常，请稍后重试")),
+    };
     if !is_login {
         return Ok(UserInfo {
             is_login: false,
@@ -414,19 +406,19 @@ pub fn parse_nav(root: &Value) -> Result<UserInfo> {
         });
     }
 
-    let uname = data
-        .and_then(|d| d.get("uname"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
     let mid = data
-        .and_then(|d| d.get("mid"))
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0)
-        .max(0);
+        .get("mid")
+        .and_then(Value::as_i64)
+        .filter(|&mid| mid > 0)
+        .ok_or_else(|| anyhow!("账号状态响应缺少有效的账号标识"))?;
+    let uname = data
+        .get("uname")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
     let avatar = data
-        .and_then(|d| d.get("face"))
-        .and_then(|v| v.as_str())
+        .get("face")
+        .and_then(Value::as_str)
         .map(upgrade_https_url)
         .unwrap_or_default();
 
@@ -766,6 +758,53 @@ mod tests {
         assert_eq!(u1.uname, "测试乐迷");
         assert_eq!(u1.mid, 42);
         assert_eq!(u1.avatar, "https://i0.hdslb.com/face.jpg");
+    }
+
+    /// 明确未登录时忽略附带资料，已登录时允许昵称和头像暂时缺失。
+    #[test]
+    fn nav_distinguishes_login_from_optional_profile_fields() {
+        let guest = parse_nav(&json!({
+            "code": 0, "data": { "isLogin": false, "mid": 42, "uname": "历史昵称" }
+        }))
+        .unwrap();
+        assert!(!guest.is_login);
+        assert_eq!(guest.mid, 0);
+        assert!(guest.uname.is_empty());
+
+        let user =
+            parse_nav(&json!({ "code": 0, "data": { "isLogin": true, "mid": 42 } })).unwrap();
+        assert!(user.is_login);
+        assert_eq!(user.mid, 42);
+    }
+
+    /// 接口异常或响应结构变化不应被误判为会话过期，也不能将服务端消息带入错误提示。
+    #[test]
+    fn nav_rejects_uncertain_status_without_echoing_messages() {
+        for payload in [
+            json!({ "data": { "isLogin": false } }),
+            json!({ "code": "0", "data": { "isLogin": false } }),
+            json!({ "code": -412, "message": "服务端原文", "data": { "isLogin": false } }),
+            json!({ "code": 0 }),
+            json!({ "code": 0, "data": null }),
+            json!({ "code": 0, "data": {} }),
+            json!({ "code": 0, "data": { "isLogin": "false" } }),
+        ] {
+            let error = parse_nav(&payload).unwrap_err();
+            assert!(!error.to_string().contains("服务端原文"));
+        }
+    }
+
+    /// 只有正整数账号标识才能确认新会话归属，避免无效登录覆盖现有会话。
+    #[test]
+    fn nav_rejects_login_without_positive_mid() {
+        for data in [
+            json!({ "isLogin": true }),
+            json!({ "isLogin": true, "mid": 0 }),
+            json!({ "isLogin": true, "mid": -1 }),
+            json!({ "isLogin": true, "mid": "42" }),
+        ] {
+            assert!(parse_nav(&json!({ "code": 0, "data": data })).is_err());
+        }
     }
 
     /// 收藏夹列表与内容必须容忍data=null，识别私密位并过滤失效条目。

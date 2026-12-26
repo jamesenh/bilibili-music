@@ -5,7 +5,7 @@
  * 解析/下载任务，所有异步阶段返回后先校验令牌，防止旧请求的回调污染当前播放状态。
  */
 import { defineStore } from 'pinia'
-import { ref, computed, watch, nextTick } from 'vue'
+import { ref, computed, watch, nextTick, onScopeDispose } from 'vue'
 import { convertFileSrc } from '@tauri-apps/api/core'
 import type { Video, Page, PlayMode, AudioQuality, QueueItem, Preferences } from '@/types/music'
 import {
@@ -18,7 +18,8 @@ import {
   apiLoadPreferences,
   apiSavePreferences,
 } from '@/services/tauriBridge'
-import { decideNextTrack, decidePrevTrack } from '@/utils/playbackLogic'
+import { createPlaylistQueue, decideNextTrack, decidePrevTrack } from '@/utils/playbackLogic'
+import { playbackQuality } from '@/utils/playlists'
 
 /** 将未知异常收敛为可读的中文错误提示文本。 */
 function formatErrorMessage(err: unknown, fallback: string): string {
@@ -27,6 +28,7 @@ function formatErrorMessage(err: unknown, fallback: string): string {
   return fallback
 }
 
+/** 在窗口、系统媒体会话和托盘之间共享同一份播放状态与队列。 */
 export const usePlayerStore = defineStore('player', () => {
   // 当前播放
   const currentVideo = ref<Video | null>(null)
@@ -54,6 +56,16 @@ export const usePlayerStore = defineStore('player', () => {
   const volume = ref<number>(0.8)
   const isMuted = ref<boolean>(false)
   const playMode = ref<PlayMode>('list_loop')
+  /** 本次运行的暂停计划，空值表示关闭，track 表示本首结束，数字为到期 Unix 毫秒数。 */
+  const sleepTimer = ref<'track' | number | null>(null)
+  /** 只保留最后一次设置的到期回调，切换计划或销毁仓库时撤销。 */
+  let sleepTimeout: ReturnType<typeof setTimeout> | undefined
+  /** 同一音源可能快速暂停再恢复，用序号排除上一次 play() 延迟返回的错误。 */
+  let resumeAttempt = 0
+  /** 暂停指令与自然结束可能在同一轮到达，暂停后禁止排队中的 ended 事件继续切歌。 */
+  let pausedByControl = false
+  /** 滑块降到零后可直接用静音键恢复上一次可听音量。 */
+  let audibleVolume = volume.value
 
   let restored: Preferences | null = null
   let preferencesReady = false
@@ -113,7 +125,10 @@ export const usePlayerStore = defineStore('player', () => {
     audioElement.muted = isMuted.value
 
     audioElement.addEventListener('timeupdate', () => {
-      if (currentVideo.value && audioElement.src) currentTime.value = audioElement.currentTime
+      if (!currentVideo.value || !audioElement.src) return
+      currentTime.value = audioElement.currentTime
+      // 隐藏窗口后 WebView 可能节流定时器，播放事件也检查实际截止时间。
+      checkSleepDeadline()
     })
 
     audioElement.addEventListener('loadedmetadata', () => {
@@ -122,16 +137,14 @@ export const usePlayerStore = defineStore('player', () => {
       }
     })
 
-    audioElement.addEventListener('ended', () => {
-      if (currentVideo.value && !isResolving.value) advanceTrack(true)
-    })
+    audioElement.addEventListener('ended', onTrackEnded)
 
     audioElement.addEventListener('play', () => {
-      isPlaying.value = true
+      if (audioElement.src && !audioElement.paused) isPlaying.value = true
     })
 
     audioElement.addEventListener('pause', () => {
-      isPlaying.value = false
+      if (audioElement.paused) isPlaying.value = false
     })
 
     audioElement.addEventListener('error', () => {
@@ -146,6 +159,7 @@ export const usePlayerStore = defineStore('player', () => {
   // 实时同步音量与静音到原生音频元素
   watch(volume, (val) => {
     const clamped = Math.max(0, Math.min(1, val))
+    if (clamped > 0) audibleVolume = clamped
     if (audioElement) {
       audioElement.volume = clamped
     }
@@ -166,15 +180,8 @@ export const usePlayerStore = defineStore('player', () => {
     return currentVideo.value.pages[currentPageIndex.value] || currentVideo.value.pages[0]
   })
 
-  // 显示标题
-  const displayTitle = computed(() => {
-    if (!currentVideo.value) return '未播放'
-    const page = currentPage.value
-    if (page && currentVideo.value.pages.length > 1) {
-      return page.part || currentVideo.value.title
-    }
-    return currentVideo.value.title
-  })
+  /** 歌单快照仅含一个分 P，仍优先显示该分 P 的曲名。 */
+  const displayTitle = computed(() => currentPage.value?.part || currentVideo.value?.title || '未播放')
 
   // 显示UP主
   const displayArtist = computed(() => {
@@ -199,10 +206,21 @@ export const usePlayerStore = defineStore('player', () => {
   /**
    * 补全分P、更新队列并解析本地音频后开播。
    * 若中途用户再次切歌，本轮滞后结果会被静默丢弃。
+   * @param video 视频详情、单分 P 快照或待补详情的列表项。
+   * @param pageIndex 视频内从零开始的数组下标，单分 P 快照始终传 0。
+   * @param followPage 已确定队列入口时跳过入队，避免重排歌单或插入合集中的后续分 P。
+   * @param overrideQuality 手动选择的音质标识，为空时沿用缓存档位或播放偏好。
    */
-  async function playVideo(video: Video, pageIndex = 0, followPage = false, overrideQuality?: number) {
+  async function playVideo(video: Video, pageIndex = 0, followPage = false, overrideQuality?: number): Promise<void> {
     const token = ++activePlayToken
+    pausedByControl = false
     lastError.value = ''
+    isPlaying.value = false
+    // “本首播完”只针对设置时的分 P，主动换曲就取消，重选本首音质则保留。
+    if (sleepTimer.value === 'track' &&
+      (currentVideo.value?.bvid !== video.bvid || currentPage.value?.cid !== video.pages[pageIndex]?.cid)) {
+      setSleepTimer(null)
+    }
 
     // 切歌前立即暂停旧音频并通知后端取消上一轮下载，避免旧声道串音或继续占带宽
     if (audioElement && isTauri()) {
@@ -211,10 +229,8 @@ export const usePlayerStore = defineStore('player', () => {
       audioElement.removeAttribute('src')
       audioElement.load()
     }
-    if (isTauri()) {
-      await apiCancelResolveAudio().catch(() => {})
-      if (!isCurrentToken(token)) return
-    }
+    // 先发取消请求，已有详情的曲目可同步更新选中位置，避免快速切歌沿用旧合集的分 P。
+    const cancelling = isTauri() ? apiCancelResolveAudio().catch(() => {}) : undefined
 
     let targetVideo = video
 
@@ -222,6 +238,9 @@ export const usePlayerStore = defineStore('player', () => {
     if (!targetVideo.pages || targetVideo.pages.length === 0) {
       isResolving.value = true
       try {
+        // 详情需要额外接口请求，快速切歌时先排除已失效的选择。
+        if (cancelling) await cancelling
+        if (!isCurrentToken(token)) return
         const detailed = await apiGetVideoDetail(video.bvid)
         if (!isCurrentToken(token)) return
         targetVideo = detailed
@@ -273,7 +292,10 @@ export const usePlayerStore = defineStore('player', () => {
     if (isTauri() && audioElement) {
       isResolving.value = true
       try {
-        const resolved = await apiResolveAudio(targetVideo, safePageIndex, overrideQuality ?? targetVideo.cachedQuality ?? quality.value)
+        // 解析必须等上一次取消完成，否则可能误取消新曲目。
+        await cancelling
+        if (!isCurrentToken(token)) return
+        const resolved = await apiResolveAudio(targetVideo, safePageIndex, overrideQuality ?? playbackQuality(targetVideo, quality.value))
         if (!isCurrentToken(token)) return
         if (!resolved) {
           // 后端因新切歌已取消当前任务，静默结束
@@ -295,7 +317,7 @@ export const usePlayerStore = defineStore('player', () => {
         }
 
         restored = null
-        isPlaying.value = true
+        isPlaying.value = !audioElement.paused
         if (!resolved.fromCache) {
           lastCacheUpdatedAt.value = Date.now()
         }
@@ -327,6 +349,24 @@ export const usePlayerStore = defineStore('player', () => {
     }
   }
 
+  /**
+   * 以本地歌单的独立快照替换队列，从指定曲目开始播放。
+   * @param tracks 已按歌单顺序排列的单分 P 视频，空或无效时保留原播放。
+   * @param startIndex 零起始的歌单行号，默认首曲，越界或非整数时不切歌。
+   */
+  async function playPlaylist(tracks: Video[], startIndex = 0): Promise<void> {
+    if (!Number.isInteger(startIndex) || startIndex < 0 || startIndex >= tracks.length) return
+    const items = createPlaylistQueue(tracks)
+    if (!items.length) {
+      lastError.value = '歌单曲目信息有误，请重新打开歌单'
+      return
+    }
+    // 不调用 clearQueue，以便首次点播同一分 P 时仍能恢复上次位置。
+    queue.value = items
+    currentIndex.value = startIndex
+    await playVideo(items[startIndex].video, 0, true)
+  }
+
   /** 切换期望音质；若当前已有曲目在播放则立即按新音质重新解析播放。 */
   function setQuality(newQuality: AudioQuality) {
     quality.value = newQuality
@@ -335,31 +375,96 @@ export const usePlayerStore = defineStore('player', () => {
     }
   }
 
-  /** 切换播放/暂停状态；尚未选歌时自动播放队列首项。 */
-  function togglePlay() {
-    if (!currentVideo.value && queue.value.length > 0) {
+  /** 系统播放键可能重复发送同一指令，已在播放时不反向切到暂停。 */
+  function play(): void {
+    if (isResolving.value) return
+    pausedByControl = false
+    if (!currentVideo.value) {
       const first = queue.value[0]
-      void playVideo(first.video, first.pageIndex)
+      if (first) void playVideo(first.video, first.pageIndex)
       return
     }
+    if (!audioElement || !isTauri()) {
+      if (duration.value > 0 && currentTime.value >= duration.value) seek(0)
+      isPlaying.value = true
+      return
+    }
+    if (!audioElement.src) {
+      void playVideo(currentVideo.value, currentPageIndex.value, true)
+      return
+    }
+    if (!audioElement.paused) return
+    const token = activePlayToken
+    const attempt = ++resumeAttempt
+    void audioElement.play().catch(() => {
+      if (isCurrentToken(token) && attempt === resumeAttempt) {
+        isPlaying.value = false
+        lastError.value = '恢复播放失败，请重新点播当前曲目'
+      }
+    })
+  }
 
-    if (!currentVideo.value || isResolving.value) return
-    if (audioElement && isTauri()) {
-      if (!audioElement.src && currentVideo.value) {
-        void playVideo(currentVideo.value, currentPageIndex.value)
-        return
-      }
-      if (audioElement.paused) {
-        void audioElement.play().catch((err) => {
-          lastError.value = formatErrorMessage(err, '恢复播放失败')
-        })
-      } else {
-        audioElement.pause()
-      }
+  /** 暂停本地音频，定时到期时也要阻止尚未完成的点播在稍后自动开声。 */
+  function pause(): void {
+    resumeAttempt++
+    pausedByControl = true
+    if (isResolving.value) {
+      activePlayToken++
+      isResolving.value = false
+      if (isTauri()) void apiCancelResolveAudio().catch(() => {})
+    }
+    if (audioElement && isTauri()) audioElement.pause()
+    isPlaying.value = false
+  }
+
+  /** 根据音频元素的即时状态切换，避免在 play 和 pause 事件送达前连续按键失效。 */
+  function togglePlay(): void {
+    if (isResolving.value) return
+    if (audioElement && isTauri() ? !audioElement.paused : isPlaying.value) pause()
+    else play()
+  }
+
+  /** 音量按整数百分点调整，向上调节时即使已到上限也能解除静音。 */
+  function adjustVolume(points: number): void {
+    const percent = Math.round(volume.value * 100) + points
+    volume.value = Math.min(100, Math.max(0, percent)) / 100
+    if (points > 0) isMuted.value = false
+  }
+
+  /** 静音时保留滑块数值，零音量下恢复上次可听音量。 */
+  function toggleMute(): void {
+    if (!volume.value) {
+      volume.value = audibleVolume
+      isMuted.value = false
     } else {
-      isPlaying.value = !isPlaying.value
+      isMuted.value = !isMuted.value
     }
   }
+
+  /** 应对电脑休眠和后台计时延迟，到期只暂停一次，避免影响用户手动恢复。 */
+  function checkSleepDeadline(): boolean {
+    if (typeof sleepTimer.value !== 'number' || Date.now() < sleepTimer.value) return false
+    setSleepTimer(null)
+    pause()
+    return true
+  }
+
+  /**
+   * 设置一次性定时暂停，保留队列和续播位置，应用重启后不恢复旧计划。
+   * @param option 从现在起的分钟数、当前分 P 播完，或传 null 取消。
+   */
+  function setSleepTimer(option: 'track' | 15 | 30 | 60 | null): void {
+    if (option === 'track' && (!currentPage.value || isResolving.value)) return
+    clearTimeout(sleepTimeout)
+    if (typeof option === 'number') {
+      const delay = option * 60_000
+      sleepTimer.value = Date.now() + delay
+      sleepTimeout = setTimeout(checkSleepDeadline, delay)
+    } else {
+      sleepTimer.value = option
+    }
+  }
+  onScopeDispose(() => clearTimeout(sleepTimeout))
 
   /** 在当前视频中选择零起始的分P索引并立即播放。 */
   function setPage(index: number) {
@@ -371,11 +476,7 @@ export const usePlayerStore = defineStore('player', () => {
   function applyDecision(decision: ReturnType<typeof decideNextTrack>) {
     if (decision.kind === 'replay') {
       seek(0)
-      if (audioElement && isTauri()) {
-        void audioElement.play().catch(() => {})
-      } else {
-        isPlaying.value = true
-      }
+      play()
       return
     }
     if (decision.kind === 'page') {
@@ -406,8 +507,20 @@ export const usePlayerStore = defineStore('player', () => {
     applyDecision(decision)
   }
 
-  /** 手动点击下一首。 */
-  function nextTrack() {
+  /** 自然播完优先兑现本首暂停，再按循环模式推进，预览和桌面共用相同的结束决策。 */
+  function onTrackEnded(): void {
+    if (!currentVideo.value || pausedByControl || isResolving.value || checkSleepDeadline()) return
+    if (sleepTimer.value === 'track') {
+      setSleepTimer(null)
+      pause()
+      return
+    }
+    advanceTrack(true)
+  }
+
+  /** 尚未开始播放时从队首开始，避免按下一首直接跳过第一项。 */
+  function nextTrack(): void {
+    if (!currentVideo.value) return play()
     advanceTrack(false)
   }
 
@@ -475,6 +588,7 @@ export const usePlayerStore = defineStore('player', () => {
   /** 清空队列、取消在飞解析任务并释放当前音频来源。 */
   function clearQueue() {
     activePlayToken++
+    setSleepTimer(null)
     queue.value = []
     restored = null
     currentVideo.value = null
@@ -520,8 +634,16 @@ export const usePlayerStore = defineStore('player', () => {
     displayTitle,
     displayArtist,
     displayCover,
+    sleepTimer,
+    setSleepTimer,
+    onTrackEnded,
+    play,
+    pause,
+    adjustVolume,
+    toggleMute,
     clearError,
     playVideo,
+    playPlaylist,
     setQuality,
     togglePlay,
     setPage,

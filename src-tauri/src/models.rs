@@ -40,6 +40,28 @@ pub struct Video {
     pub pages: Vec<Page>,
 }
 
+/// 本机歌单的侧栏摘要，打开歌单时再读取各分 P 的元数据。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaylistSummary {
+    /// 本地曲库分配的稳定标识，与 B 站收藏夹编号无关。
+    pub id: i64,
+    /// 已去除首尾空白的歌单名。
+    pub name: String,
+    /// 按视频和 cid 去重后的分 P 数量。
+    pub track_count: usize,
+}
+
+/// 单次排序只允许和相邻曲目交换，避免按过期的前端下标覆盖整个歌单。
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PlaylistDirection {
+    /// 与上一首交换。
+    Up,
+    /// 与下一首交换。
+    Down,
+}
+
 /// 表示一页搜索结果及其分页统计。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -179,6 +201,17 @@ pub struct UserInfo {
     pub uname: String,
     pub mid: i64,
     pub avatar: String,
+}
+
+/// 复用原有账号资料的顶层字段，额外区分未保存会话和已被官网判定过期的会话。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountCheck {
+    /// 检测开始时客户端是否持有可供验证的凭据。
+    pub has_session: bool,
+    /// 只传递公开资料和验证结果，网络异常通过命令错误返回。
+    #[serde(flatten)]
+    pub user: UserInfo,
 }
 
 /// 返回已知音质档位的标称码率（bit/s），用于接口未返回码率或盲查缓存时的兜底。
@@ -323,8 +356,31 @@ mod tests {
 
     use super::{
         cache_file_name, clean_html_tags, is_plain_file_name, sha1_hex, upgrade_https_url,
-        CachedTrackItem, PlayHistoryItem, UserInfo, Video,
+        CachedTrackItem, PlayHistoryItem, PlaylistDirection, PlaylistSummary, UserInfo, Video,
     };
+
+    /// 歌单数量字段与前端驼峰命名一致，调序方向只允许约定的两个值。
+    #[test]
+    fn playlist_summary_and_direction_match_ipc() {
+        let summary = PlaylistSummary {
+            id: 7,
+            name: "晨间".into(),
+            track_count: 3,
+        };
+        assert_eq!(
+            serde_json::to_value(summary).unwrap(),
+            serde_json::json!({"id": 7, "name": "晨间", "trackCount": 3})
+        );
+        assert!(matches!(
+            serde_json::from_str::<PlaylistDirection>(r#""up""#),
+            Ok(PlaylistDirection::Up)
+        ));
+        assert!(matches!(
+            serde_json::from_str::<PlaylistDirection>(r#""down""#),
+            Ok(PlaylistDirection::Down)
+        ));
+        assert!(serde_json::from_str::<PlaylistDirection>(r#""left""#).is_err());
+    }
 
     /// 搜索关键词的高亮标签必须去掉，曲名中的中文保留。
     #[test]

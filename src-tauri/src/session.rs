@@ -134,7 +134,8 @@ impl SessionStore {
                 std::fs::set_permissions(&part_path, std::fs::Permissions::from_mode(0o600))?;
             }
 
-            replace_file_atomic(&part_path, &self.file_path)?;
+            // 同目录重命名支持原子覆盖。若系统因权限或占用拒绝替换，必须保留原会话。
+            std::fs::rename(&part_path, &self.file_path)?;
             Ok(())
         })();
 
@@ -178,26 +179,6 @@ fn open_restricted_temp(path: &Path) -> std::io::Result<std::fs::File> {
     opts.open(path)
 }
 
-/// 跨平台替换目标文件：先执行原子 `rename`，在Windows目标被只读或旧语义阻挡时再安全替换。
-fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
-    match std::fs::rename(src, dst) {
-        Ok(()) => Ok(()),
-        #[cfg(windows)]
-        Err(err)
-            if matches!(
-                err.kind(),
-                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
-            ) =>
-        {
-            if dst.exists() {
-                std::fs::remove_file(dst)?;
-            }
-            std::fs::rename(src, dst)
-        }
-        Err(err) => Err(err),
-    }
-}
-
 /// 将原始Cookie文本（形如 `SESSDATA=xxx; bili_jct=yyy`）解析为键值映射字典。
 ///
 /// 不对值做URL解码，避免破坏已百分号编码的 `SESSDATA`。
@@ -217,6 +198,35 @@ pub fn parse_cookie_header(raw: &str) -> HashMap<String, String> {
         }
     }
     map
+}
+
+/// 接收用户手动粘贴的 Cookie 值或带字段名的请求头，只保留只读登录需要的会话和设备标识。
+/// 不访问浏览器。误粘贴其他来源或限定路径的响应字段、缺少有效登录凭据时返回空值。
+pub fn manual_cookie_header(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let value = match raw.split_once(':') {
+        Some((name, value)) if name.trim().eq_ignore_ascii_case("cookie") => value,
+        _ => raw,
+    };
+    let mut selected = parse_cookie_header(value);
+    for (key, value) in &selected {
+        if (key.eq_ignore_ascii_case("domain")
+            && !matches!(value.as_str(), "bilibili.com" | ".bilibili.com"))
+            || (key.eq_ignore_ascii_case("path") && value != "/")
+        {
+            return None;
+        }
+    }
+    // 手动粘贴的整行可能还含写操作和刷新凭据，客户端只读访问不需要保存这些字段。
+    selected.retain(|key, value| {
+        matches!(
+            key.as_str(),
+            "SESSDATA" | "buvid3" | "buvid4" | "b_nut" | "buvid_fp" | "b_lsid"
+        ) && value.bytes().all(|b| b.is_ascii_graphic())
+    });
+    selected
+        .contains_key("SESSDATA")
+        .then(|| format_cookie_header(&selected))
 }
 
 /// 将Cookie键值映射字典格式化为稳定的HTTP请求头字符串。
@@ -240,7 +250,37 @@ mod tests {
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use super::{format_cookie_header, parse_cookie_header, Session, SessionStore};
+    use super::{
+        format_cookie_header, manual_cookie_header, parse_cookie_header, Session, SessionStore,
+    };
+
+    /// 仅接受官网根域下的只读登录信息，保留百分号和等号，过滤其他路径、站点与写操作凭据。
+    #[test]
+    fn browser_import_requires_scoped_session() {
+        let marker = format!("{}%2C==", std::process::id());
+        let value = marker.as_str();
+        for text in [
+            format!("SESSDATA={value}; Domain=bilibili.com.example.org"),
+            format!("SESSDATA={value}; domain=passport.bilibili.com"),
+            format!("SESSDATA={value}; Path=/login"),
+            "SESSDATA=".into(),
+            "SESSDATA=;".into(),
+            "SESSDATA=\r\n".into(),
+            format!("bili_jct={value}; refresh_token={value}; buvid3={value}"),
+        ] {
+            assert!(manual_cookie_header(&text).is_none());
+        }
+        let raw =
+            format!("SESSDATA={value}; buvid3={value}; bili_jct={value}; refresh_token={value}");
+        let header =
+            manual_cookie_header(&format!("Cookie: {raw}; Domain=.bilibili.com; Path=/")).unwrap();
+        assert!(manual_cookie_header(&raw).as_ref() == Some(&header));
+        assert!(manual_cookie_header(&format!("cookie: {raw}")).as_ref() == Some(&header));
+        let map = parse_cookie_header(&header);
+        assert_eq!(map.len(), 2);
+        assert!(map.contains_key("buvid3"));
+        assert!(map.get("SESSDATA") == Some(&marker));
+    }
 
     /// 生成位于系统临时目录下的唯一测试会话路径。
     fn sandbox_session_path(label: &str) -> PathBuf {

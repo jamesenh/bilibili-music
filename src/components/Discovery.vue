@@ -13,6 +13,8 @@ const emit = defineEmits<{
   play: [video: Video, pageIndex?: number]
   pages: [video: Video]
   cache: [video: Video]
+  /** 将最近播放中的指定分 P 加入本机歌单。 */
+  'add-to-playlist': [video: Video]
 }>()
 
 /** 主题只提供搜索词，不伪造合集编号或曲目数。 */
@@ -69,6 +71,7 @@ const feature = computed(() => features[slide.value])
       <button @click="emit('history')">查看全部 <ChevronRight /></button>
     </div>
     <TrackTable v-if="recent.length" :videos="recent.slice(0,5)" compact
+      @add-to-playlist="emit('add-to-playlist', $event)"
       @play="(video, i) => emit('play', video, i)" @open-pages="emit('pages', $event)" @cache-all="emit('cache', $event)" />
     <p v-else class="recent-empty">暂无播放记录</p>
   </section>

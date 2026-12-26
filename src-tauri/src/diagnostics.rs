@@ -251,16 +251,28 @@ fn archive(out: &mut impl Write, data: &[u8]) -> std::io::Result<()> {
     out.write_all(&[0, 0])
 }
 
+/// 从平台提供的用户目录拼出日志写入和文件管理器共用的路径。
+fn desktop_log_dir(root: &Path) -> PathBuf {
+    // Windows 文件写入接受混合分隔符，但 explorer.exe 可能因此打开“文档”，需逐段拼接。
+    #[cfg(target_os = "windows")]
+    let base = root.join("BiliMusic").join("Logs");
+    #[cfg(target_os = "macos")]
+    let base = root.join("Library/Logs/BiliMusic");
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let base = root.join("BiliMusic");
+    base.join("Rust")
+}
+
 /// 桌面入口按平台选择独立的诊断目录，无法定位时关闭日志，不回退到会话目录。
 pub fn init(level: &str) {
     #[cfg(target_os = "windows")]
-    let base = dirs::data_local_dir().map(|d| d.join("BiliMusic/Logs"));
+    let root = dirs::data_local_dir();
     #[cfg(target_os = "macos")]
-    let base = dirs::home_dir().map(|d| d.join("Library/Logs/BiliMusic"));
+    let root = dirs::home_dir();
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let base = dirs::state_dir().map(|d| d.join("BiliMusic"));
-    if let Some(dir) = base {
-        let _ = LOG.set(Diagnostics::new(dir.join("Rust"), level));
+    let root = dirs::state_dir();
+    if let Some(root) = root {
+        let _ = LOG.set(Diagnostics::new(desktop_log_dir(&root), level));
         record(Event::Startup, 0);
     }
 }
@@ -290,8 +302,19 @@ pub fn export() -> Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    //! 只使用独立目录验证轮转、级别与导出内容白名单。
+    //! 只使用独立路径验证目录拼接、轮转、级别与导出内容白名单。
     use super::*;
+
+    /// 资源管理器接收原始路径，直接比较 Path 会忽略 Windows 上两种分隔符的区别。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_log_dir_uses_native_separators_for_explorer() {
+        let dir = desktop_log_dir(Path::new(r"C:\测试 用户\AppData\Local"));
+        assert_eq!(
+            dir.as_os_str(),
+            r"C:\测试 用户\AppData\Local\BiliMusic\Logs\Rust"
+        );
+    }
 
     /// 即使其他文件或外部追加的文本含敏感内容，导出也只保留已知结构的事件。
     #[test]

@@ -1,15 +1,17 @@
 //! 管理HTTP会话、预热等待、请求头、限速与412/429退避重试。
 //!
 //! 设计约束：
-//! - 严格遵守凭据纪律，不在日志或错误消息中暴露 `SESSDATA` 等敏感值；
+//! - 自动 Cookie 存储只接收匿名设备标记，登录凭据仅从显式会话读取，且不进入日志或错误消息；
 //! - 接口客户端与音频媒体客户端分离，音频CDN请求绝不附带 `Origin` 头；
 //! - 业务请求必须等待首次预热完成再发出，降低触发B站412风控的概率。
 
-use anyhow::{anyhow, Result};
-use reqwest::header::{HeaderMap, HeaderValue, REFERER, USER_AGENT};
-use reqwest::StatusCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, Result};
+use reqwest::cookie::{CookieStore, Jar};
+use reqwest::header::{HeaderMap, HeaderValue, REFERER, USER_AGENT};
+use reqwest::{StatusCode, Url};
 use tokio::sync::Mutex;
 
 use crate::diagnostics::{record, Event};
@@ -26,6 +28,37 @@ pub const DEFAULT_MAX_RETRIES: usize = 3;
 pub const DEFAULT_BASE_BACKOFF: Duration = Duration::from_secs(1);
 /// 默认预热主页地址，用于下发匿名 `buvid3` / `b_nut`。
 pub const DEFAULT_WARMUP_URL: &str = "https://www.bilibili.com/";
+
+/// 让候选会话与正式会话共享匿名预热结果，防止响应头在验证失败或登出后恢复登录。
+#[derive(Default)]
+struct AnonymousCookieStore {
+    /// 域、路径和有效期仍由 reqwest 按原规则处理。
+    jar: Jar,
+}
+
+impl CookieStore for AnonymousCookieStore {
+    /// 仅放行明确的设备标记，不让未知的账号字段通过 Set-Cookie 进入共享存储。
+    fn set_cookies(&self, headers: &mut dyn Iterator<Item = &HeaderValue>, url: &Url) {
+        let mut anonymous = headers.filter(|header| {
+            header
+                .to_str()
+                .ok()
+                .and_then(|text| text.split_once('='))
+                .is_some_and(|(name, _)| {
+                    matches!(
+                        name.trim(),
+                        "buvid3" | "buvid4" | "b_nut" | "buvid_fp" | "b_lsid"
+                    )
+                })
+        });
+        self.jar.set_cookies(&mut anonymous, url);
+    }
+
+    /// 仅在请求未显式提供 Cookie 头时由 reqwest 取出匹配的匿名标记。
+    fn cookies(&self, url: &Url) -> Option<HeaderValue> {
+        self.jar.cookies(url)
+    }
+}
 
 /// 客户端运行参数，生产路径使用防风控默认值，测试可注入本地地址与短退避。
 #[derive(Debug, Clone)]
@@ -92,7 +125,7 @@ impl BiliClient {
         Self::with_store_and_config(session_store, ClientConfig::default())
     }
 
-    /// 使用注入的会话存储和运行配置创建客户端（供测试与自定义目录使用）。
+    /// 使用注入的会话存储和运行配置创建客户端，隔离匿名设备标记与已验证的账号凭据。
     ///
     /// # Errors
     /// HTTP客户端构建失败时返回错误。
@@ -109,7 +142,7 @@ impl BiliClient {
 
         let api_client = reqwest::Client::builder()
             .default_headers(api_headers)
-            .cookie_store(true)
+            .cookie_provider(Arc::new(AnonymousCookieStore::default()))
             .gzip(true)
             .timeout(config.timeout)
             .build()?;
@@ -203,7 +236,7 @@ impl BiliClient {
         })
     }
 
-    /// 保存凭据：先落盘校验成功后再更新内存Cookie，避免内存与磁盘状态分裂。
+    /// 将通过校验的 Cookie 原文及对应昵称、账号标识保存为本地会话。
     ///
     /// # Errors
     /// Cookie中缺少 `SESSDATA` 或磁盘写入失败时返回错误。
@@ -224,23 +257,45 @@ impl BiliClient {
             return Err(anyhow!("Cookie 中缺少有效的 SESSDATA 凭据"));
         }
 
-        let header_str = format_cookie_header(&session.cookies);
-        self.session_store.save(&session)?;
-
-        let mut c = self.cookies.lock().await;
-        *c = Some(header_str);
-        Ok(())
+        self.commit_session(Some(session)).await
     }
 
-    /// 清理凭据：优先删除磁盘 `session.json`，若删除失败则如实报错不假装登出成功。
+    /// 删除磁盘上的 `session.json`，删除失败时保留内存会话并报告错误。
     ///
     /// # Errors
     /// 磁盘会话文件因占用或权限不足无法删除时返回错误。
     pub async fn clear_cookie(&self) -> Result<()> {
-        self.session_store.clear()?;
-        let mut c = self.cookies.lock().await;
-        *c = None;
-        Ok(())
+        self.commit_session(None).await
+    }
+
+    /// 串行提交会话变更，传入空值表示登出。
+    ///
+    /// # Errors
+    /// 文件操作失败或阻塞任务异常时返回中文提示，避免暴露底层错误中的敏感信息。
+    async fn commit_session(&self, session: Option<Session>) -> Result<()> {
+        let store = self.session_store.clone();
+        // 在异步环境排队，再把锁交给阻塞任务。即使调用方停止等待，写盘与内存更新也不会被拆开。
+        let mut current = self.cookies.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            *current = match session {
+                Some(session) => {
+                    let header = format_cookie_header(&session.cookies);
+                    store
+                        .save(&session)
+                        .map_err(|_| anyhow!("保存本地会话失败，请检查目录权限和磁盘空间"))?;
+                    Some(header)
+                }
+                None => {
+                    store
+                        .clear()
+                        .map_err(|_| anyhow!("删除本地会话失败，请检查文件占用和目录权限"))?;
+                    None
+                }
+            };
+            Ok(())
+        })
+        .await
+        .map_err(|_| anyhow!("本地会话操作异常，请重试"))?
     }
 
     /// 获取会话文件完整路径，供前端明示凭据存储位置。
@@ -534,6 +589,142 @@ mod tests {
         assert!(!client.has_cookie().await);
         assert!(!path.exists());
         server.await.unwrap();
+    }
+
+    /// 候选验证失败和正式登出后，匿名请求都只能携带预热设备标记。
+    #[tokio::test]
+    async fn response_cookies_cannot_restore_a_rejected_or_cleared_session() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let path = temp_session_path("anonymous");
+        let client = BiliClient::with_store_and_config(
+            SessionStore::with_path(path.clone()),
+            ClientConfig {
+                warmup_url: format!("http://{addr}/warmup"),
+                min_request_interval: Duration::ZERO,
+                max_retries: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let server = tokio::spawn(async move {
+            for route in [
+                "/warmup",
+                "/x/web-interface/nav",
+                "/guest",
+                "/active",
+                "/logout",
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 2048];
+                let n = socket.read(&mut buf).await.unwrap();
+                let request = String::from_utf8_lossy(&buf[..n]);
+                assert!(request.starts_with(&format!("GET {route} ")));
+                // 只比较字段名，断言失败时也不能输出请求原文。
+                let mut names: Vec<_> = request
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .filter(|(name, _)| name.eq_ignore_ascii_case("Cookie"))
+                    .flat_map(|(_, value)| value.split(';'))
+                    .filter_map(|pair| pair.split_once('=').map(|(name, _)| name.trim()))
+                    .collect();
+                names.sort_unstable();
+                match route {
+                    "/warmup" => assert!(names.is_empty()),
+                    "/x/web-interface/nav" | "/active" => assert_eq!(names, ["SESSDATA"]),
+                    _ => assert_eq!(names, ["b_nut", "buvid3", "buvid4"]),
+                }
+
+                let fields: &[&str] = if route == "/warmup" {
+                    &["buvid3", "buvid4", "b_nut"]
+                } else {
+                    &[
+                        "SESSDATA",
+                        "bili_jct",
+                        "DedeUserID",
+                        "unknown_account_field",
+                    ]
+                };
+                let mut headers = String::new();
+                for field in fields {
+                    headers.push_str(&format!(
+                        "Set-Cookie: {field}={}; Path=/\r\n",
+                        std::process::id()
+                    ));
+                }
+                let body = if route == "/x/web-interface/nav" {
+                    r#"{"code":-101}"#
+                } else {
+                    "{}"
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        let raw = format!("SESSDATA={}", std::process::id());
+        let candidate = client.candidate_session(&raw).unwrap();
+        let api = crate::api::BiliApi::with_base_url(candidate, format!("http://{addr}"));
+        assert!(!api.get_user_info().await.unwrap().is_login);
+        assert!(!client.has_cookie().await);
+        client
+            .get_json::<Value>(&format!("http://{addr}/guest"))
+            .await
+            .unwrap();
+
+        client.set_cookie(raw, String::new(), 42).await.unwrap();
+        assert!(path.is_file());
+        client
+            .get_json::<Value>(&format!("http://{addr}/active"))
+            .await
+            .unwrap();
+        client.clear_cookie().await.unwrap();
+        assert!(!client.has_cookie().await);
+        assert!(!path.exists());
+        client
+            .get_json::<Value>(&format!("http://{addr}/logout"))
+            .await
+            .unwrap();
+        server.await.unwrap();
+        std::fs::remove_dir(path.parent().unwrap()).unwrap();
+    }
+
+    /// 用同名目录模拟写入和删除失败，确保内存会话不会先于磁盘变更。
+    #[tokio::test]
+    async fn failed_session_writes_and_deletions_preserve_active_cookie() {
+        let path = temp_session_path("commit_error");
+        let client = BiliClient::with_store_and_config(
+            SessionStore::with_path(path.clone()),
+            ClientConfig::default(),
+        )
+        .unwrap();
+        let raw = format!("SESSDATA={}", std::process::id());
+        client
+            .set_cookie(raw.clone(), String::new(), 42)
+            .await
+            .unwrap();
+        let part = path.with_file_name("session.json.part");
+        std::fs::create_dir(&part).unwrap();
+        let replacement = format!("SESSDATA={}", u64::from(std::process::id()) + 1);
+        assert!(client
+            .set_cookie(replacement, String::new(), 43)
+            .await
+            .is_err());
+        assert!(client.current_cookie_header().await.as_ref() == Some(&raw));
+        assert_eq!(client.session_store.load().unwrap().mid, 42);
+        std::fs::remove_dir(part).unwrap();
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(client.clear_cookie().await.is_err());
+        assert!(client.current_cookie_header().await.as_ref() == Some(&raw));
+        std::fs::remove_dir(&path).unwrap();
+        client.clear_cookie().await.unwrap();
+        assert!(!client.has_cookie().await);
+        std::fs::remove_dir(path.parent().unwrap()).unwrap();
     }
 
     /// 不可重试状态码（403）必须立刻失败，不得白耗重试次数，且媒体流不带Origin头。

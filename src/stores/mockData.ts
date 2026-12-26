@@ -1,6 +1,24 @@
 /** 提供浏览器预览数据，使非 Tauri 预览环境无需真实账号与网络请求。 */
 import type { Video } from '@/types/music'
 
+/** 仅供浏览器调试歌单布局，刷新即丢弃，不接触桌面曲库或账号。 */
+export const previewPlaylists = new Map<number, {
+  /** 预览中输入的名称。 */
+  name: string
+  /** 按添加顺序保留的单分 P 曲目。 */
+  tracks: Video[]
+}>()
+
+/** 预览歌单使用单调递增的编号，避免删除后重用旧导航记录。 */
+let nextPreviewId = 1
+
+/** 为本次浏览器预览新建歌单，不提供持久化。 */
+export function createPreviewPlaylist(name: string, tracks: Video[]): number {
+  const id = nextPreviewId++
+  previewPlaylists.set(id, { name, tracks: [...tracks] })
+  return id
+}
+
 export const MOCK_VIDEOS: Video[] = [
   {
     bvid: 'BV1GJ411x7h7',

@@ -24,7 +24,22 @@ export interface Video {
   pages: Page[]
   /** 从本地缓存行点播时使用该行的实际档位。 */
   cachedQuality?: number
+  /** 仅供本机歌单队列选档，按同一分 P 的可用缓存记录生成，不持久化。 */
+  playlistQualities?: readonly number[]
 }
+
+/** 本机歌单的侧栏摘要，曲目只在进入歌单时加载。 */
+export interface PlaylistSummary {
+  /** 本机曲库分配的稳定编号，改名不改变导航地址。 */
+  id: number
+  /** 去除首尾空白后的歌单名，最多 60 个字符。 */
+  name: string
+  /** 按 bvid 和 cid 去重后的曲目数。 */
+  trackCount: number
+}
+
+/** 在歌单中移动一个位置，以分 P 标识定位，避免传递可能失效的行号。 */
+export type PlaylistDirection = 'up' | 'down'
 
 /** 持久化的下载进度只统计已经完整写入的分P。 */
 export interface DownloadTask {
@@ -61,6 +76,30 @@ export interface ResolvedAudio {
 }
 
 export type PlayMode = 'sequence' | 'list_loop' | 'single_loop' | 'shuffle'
+
+/** 原生托盘只发送预定义操作，播放和队列决策仍由主窗口执行。 */
+export type TrayAction = 'previous' | 'toggle' | 'next' | 'volumeDown' | 'volumeUp' | 'mute' | 'quit'
+
+/** 系统播放菜单实际可用的平台，空值表示窗口将按系统默认方式关闭。 */
+export type TrayPlatform = 'windows' | 'macos' | null
+
+/** 与 Rust TrayPlayback 对应的最小播放快照，不传路径、封面和播放进度。 */
+export interface TrayPlayback {
+  /** 已选分 P 的曲名，未选曲时传空字符串。 */
+  title: string
+  /** 当前曲目的作者，无记录时传空字符串。 */
+  artist: string
+  /** 音频是否实际在播放。 */
+  playing: boolean
+  /** 解析下载过程中临时禁用播放按钮。 */
+  resolving: boolean
+  /** 已选曲目或队列有待播项时允许切歌。 */
+  hasTracks: boolean
+  /** 保留静音状态或零音量下的恢复入口。 */
+  muted: boolean
+  /** 取整的音量百分比，范围为 0 至 100。 */
+  volume: number
+}
 
 export type AudioQuality = 30280 | 30232 | 30216 | 30250 | 30251
 
@@ -151,3 +190,15 @@ export interface UserInfo {
   mid: number
   avatar: string
 }
+
+/** 账号检测保留原有公开资料字段，额外区分未导入凭据和已有凭据失效。 */
+export interface AccountCheck extends UserInfo {
+  /** 检测前是否存在本地会话，不代表服务端仍认可该会话。 */
+  hasSession: boolean
+}
+
+/** 只有官网明确否认现有会话时才标记过期，网络异常单独展示。 */
+export type AccountStatus = 'loggedOut' | 'loggedIn' | 'expired' | 'unavailable'
+
+/** 打开网页只等待系统调度，客户端登录和退出分别以文件写入、删除成功为准。 */
+export type AccountOperation = 'idle' | 'opening' | 'saving' | 'logout'

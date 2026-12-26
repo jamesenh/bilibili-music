@@ -1,17 +1,22 @@
 /** 集中封装 Tauri 命令调用边界；浏览器预览环境回退到演示数据。 */
 import { invoke } from '@tauri-apps/api/core'
+import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import type {
+  AccountCheck,
   DownloadTask, TaskAction, Preferences,
+  TrayAction, TrayPlatform, TrayPlayback,
   Video,
   SearchResult,
   ResolvedAudio,
   PlayHistoryItem,
+  PlaylistDirection,
+  PlaylistSummary,
   CachedTrackItem,
   FavFolder,
   FavPage,
   UserInfo,
 } from '@/types/music'
-import { MOCK_VIDEOS } from '@/stores/mockData'
+import { createPreviewPlaylist, MOCK_VIDEOS, previewPlaylists } from '@/stores/mockData'
 
 /** 判断当前是否运行在 Tauri 桌面容器内。 */
 export function isTauri(): boolean {
@@ -57,11 +62,26 @@ export async function apiWindowToggleMaximize(): Promise<void> {
   }
 }
 
-/** 关闭桌面窗口。 */
+/** 请求关闭主窗口，后端仅在系统托盘可用时转为隐藏。 */
 export async function apiWindowClose(): Promise<void> {
   if (isTauri()) {
     await invoke('window_close')
   }
+}
+
+/** 偏好保存后彻底退出桌面进程，绕过关闭窗口时的后台留存。 */
+export async function apiExitApp(): Promise<void> {
+  if (isTauri()) await invoke('exit_app')
+}
+
+/** 订阅主窗口的原生菜单操作，返回卸载时必须调用的注销函数。 */
+export function apiListenPlayback(handle: (action: TrayAction) => void): Promise<UnlistenFn> {
+  return listen<TrayAction>('playback-control', event => handle(event.payload), { target: 'main' })
+}
+
+/** 同步菜单可见状态，返回实际创建成功的系统托盘平台。 */
+export function apiSyncPlaybackTray(playback: TrayPlayback): Promise<TrayPlatform> {
+  return invoke<TrayPlatform>('sync_playback_tray', { playback })
 }
 
 /** 查询当前窗口是否最大化。 */
@@ -164,6 +184,64 @@ export async function apiClearPlayHistory(): Promise<void> {
   }
 }
 
+/** 读取按新建时间倒序排列的本机歌单摘要，桌面请求失败时直接报告给调用方。 */
+export async function apiListPlaylists(): Promise<PlaylistSummary[]> {
+  if (isTauri()) return invoke<PlaylistSummary[]>('list_playlists')
+  return Array.from(previewPlaylists, ([id, list]) => ({ id, name: list.name, trackCount: list.tracks.length })).reverse()
+}
+
+/** 读取歌单顺序下的单分 P 快照，预览也返回独立数组，避免未确认的操作改变显示顺序。 */
+export async function apiGetPlaylistTracks(playlistId: number): Promise<Video[]> {
+  if (isTauri()) return invoke<Video[]>('get_playlist_tracks', { playlistId })
+  return [...previewPlaylists.get(playlistId)!.tracks]
+}
+
+/** 同一事务内建立歌单并写入所选分 P，空数组表示只建歌单。 */
+export async function apiCreatePlaylist(name: string, tracks: Video[]): Promise<PlaylistSummary> {
+  if (isTauri()) return invoke<PlaylistSummary>('create_playlist', { name, tracks })
+  return { id: createPreviewPlaylist(name, tracks), name, trackCount: tracks.length }
+}
+
+/** 改名只更新本地摘要。 */
+export async function apiRenamePlaylist(playlistId: number, name: string): Promise<void> {
+  if (isTauri()) return invoke('rename_playlist', { playlistId, name })
+  previewPlaylists.get(playlistId)!.name = name
+}
+
+/** 按稳定编号删除歌单及其曲目关联，不删除媒体文件。 */
+export async function apiDeletePlaylist(playlistId: number): Promise<void> {
+  if (isTauri()) return invoke('delete_playlist', { playlistId })
+  previewPlaylists.delete(playlistId)
+}
+
+/** 追加已选分 P，返回跳过重复项后实际新增的曲目数。 */
+export async function apiAddPlaylistTracks(playlistId: number, tracks: Video[]): Promise<number> {
+  if (isTauri()) return invoke<number>('add_playlist_tracks', { playlistId, tracks })
+  const saved = previewPlaylists.get(playlistId)!.tracks
+  const before = saved.length
+  for (const track of tracks) {
+    if (!saved.some(v => v.bvid === track.bvid && v.pages[0].cid === track.pages[0].cid)) saved.push(track)
+  }
+  return saved.length - before
+}
+
+/** 按视频和原始 cid 移除一条关联，或向上、向下移动一位。 */
+export async function apiEditPlaylistTrack(
+  playlistId: number, bvid: string, cid: number, action: PlaylistDirection | 'remove'
+): Promise<void> {
+  if (isTauri()) {
+    const target = { playlistId, bvid, cid }
+    return action === 'remove'
+      ? invoke('remove_playlist_track', target)
+      : invoke('move_playlist_track', { ...target, direction: action })
+  }
+  const tracks = previewPlaylists.get(playlistId)!.tracks
+  const index = tracks.findIndex(v => v.bvid === bvid && v.pages[0].cid === cid)
+  if (index < 0) return
+  const [track] = tracks.splice(index, 1)
+  if (action !== 'remove') tracks.splice(Math.max(0, index + (action === 'up' ? -1 : 1)), 0, track)
+}
+
 /** 获取本地缓存曲目列表（后端已先与磁盘文件对账）。 */
 export async function apiGetCachedTracks(): Promise<CachedTrackItem[]> {
   if (isTauri()) {
@@ -211,12 +289,13 @@ export async function apiClearSearchHistory(): Promise<void> {
   }
 }
 
-/** 获取当前账号登录信息。 */
-export async function apiGetUserInfo(): Promise<UserInfo> {
+/** 只读检测本地会话，网络失败时抛错以便保留上次已验证的账号资料。 */
+export async function apiGetUserInfo(): Promise<AccountCheck> {
   if (isTauri()) {
-    return await invoke<UserInfo>('get_user_info')
+    return await invoke<AccountCheck>('get_user_info')
   }
   return {
+    hasSession: false,
     isLogin: false,
     uname: '',
     mid: 0,
@@ -224,17 +303,16 @@ export async function apiGetUserInfo(): Promise<UserInfo> {
   }
 }
 
+/** 仅请求系统默认浏览器打开固定的 B 站首页，不传地址、登录凭据或个人资料。 */
+export async function apiOpenBilibili(): Promise<void> {
+  if (!isTauri()) throw new Error('请在桌面客户端中打开 B 站')
+  await invoke('open_bilibili')
+}
+
 /** 保存用户 Cookie 并返回经 `/nav` 校验后的账号信息。 */
 export async function apiSaveCookie(cookieStr: string): Promise<UserInfo> {
-  if (isTauri()) {
-    return await invoke<UserInfo>('save_cookie', { cookieStr })
-  }
-  return {
-    isLogin: true,
-    uname: '网页端演示用户',
-    mid: 10001,
-    avatar: '',
-  }
+  if (!isTauri()) throw new Error('请在桌面客户端中登录')
+  return invoke<UserInfo>('save_cookie', { cookieStr })
 }
 
 /** 退出登录并删除本地 `session.json`。 */
@@ -252,7 +330,18 @@ export async function apiGetSessionPath(): Promise<string> {
   return '%APPDATA%\\BiliMusic\\session.json'
 }
 
-/** 获取当前登录用户的收藏夹列表。 */
+/** 按已验证账号的 mid 读取本机隐藏的收藏夹编号，预览不访问配置文件。 */
+export async function apiLoadHiddenFavFolders(mid: number): Promise<number[]> {
+  return isTauri() ? invoke<number[]>('load_hidden_fav_folders', { mid }) : []
+}
+
+/** 只在本机保存该账号的隐藏编号，空数组表示全部显示，不向 B 站提交修改。 */
+export async function apiSaveHiddenFavFolders(mid: number, hiddenIds: number[]): Promise<void> {
+  if (!isTauri()) throw new Error('请在桌面客户端中设置收藏夹显示')
+  await invoke('save_hidden_fav_folders', { mid, hiddenIds })
+}
+
+/** 获取当前登录用户的收藏夹列表，包含本机已隐藏的项目，以便重新勾选。 */
 export async function apiGetUserFavFolders(): Promise<FavFolder[]> {
   if (isTauri()) {
     return await invoke<FavFolder[]>('get_user_fav_folders')

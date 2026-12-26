@@ -24,3 +24,22 @@ export function travel(stack: ReturnType<typeof home>, step: -1 | 1): LocationEn
   if (next) stack.index += step
   return next
 }
+
+/** 同步清理前进和后退记录，当前页被移除时回到最近的有效页，首项发现页始终保留。 */
+function retainPages(stack: ReturnType<typeof home>, keep: (entry: LocationEntry) => boolean): LocationEntry {
+  const previous = stack.entries.slice(0, stack.index + 1).filter(keep)
+  stack.entries = stack.entries.filter(keep)
+  stack.index = previous.length - 1
+  return stack.entries[stack.index]
+}
+
+/** 删除本地歌单后清理其全部访问记录，回到最近一个仍存在的页面并保留搜索意图。 */
+export function forgetPlaylist(stack: ReturnType<typeof home>, id: number): LocationEntry {
+  return retainPages(stack, entry => entry.nav !== 'playlist-' + id)
+}
+
+/** 清理已隐藏或已不在当前账号列表内的收藏夹，精确匹配编号以保留同名歌单和其他页面。 */
+export function retainVisibleFavs(stack: ReturnType<typeof home>, visibleIds: number[]): LocationEntry {
+  const allowed = new Set(visibleIds.map(id => 'fav-' + id))
+  return retainPages(stack, entry => !entry.nav.startsWith('fav-') || allowed.has(entry.nav))
+}

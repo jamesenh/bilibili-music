@@ -1,6 +1,5 @@
 <script setup lang="ts">
-/** 展示播放进度与控制入口，播放、音量、音质与切歌行为统一交给共享仓库。 */
-import Artwork from './Artwork.vue'
+/** 展示播放进度、定时暂停和播放控件，音量、音质和切歌统一交给共享仓库。 */
 import { ref, computed, watch } from 'vue'
 import {
   Play,
@@ -13,10 +12,13 @@ import {
   Volume2,
   VolumeX,
   ListMusic,
+  ListPlus,
   Layers,
   AudioLines,
   Loader2,
 } from 'lucide-vue-next'
+import Artwork from './Artwork.vue'
+import SleepTimer from './SleepTimer.vue'
 import { usePlayerStore } from '@/stores/player'
 import { formatDuration } from '@/utils/format'
 import { QUALITY_OPTIONS, type AudioQuality } from '@/types/music'
@@ -25,6 +27,8 @@ const player = usePlayerStore()
 
 const emit = defineEmits<{
   (e: 'open-pages'): void
+  /** 由主窗口记录点击时正在播放的分 P。 */
+  (e: 'add-to-playlist'): void
 }>()
 
 const isDragging = ref(false)
@@ -79,6 +83,7 @@ const repeatTitle = computed(() => {
           </button>
         </div>
       </div>
+      <button v-if="player.currentPage" class="icon-btn shrink-0" title="将当前曲目添加到歌单" @click="emit('add-to-playlist')"><ListPlus /></button>
     </section>
     <section class="transport">
       <div class="controls">
@@ -112,12 +117,14 @@ const repeatTitle = computed(() => {
         </select>
       </label>
       <div class="volume">
-        <button class="icon-btn" title="静音" :aria-pressed="player.isMuted" @click="player.isMuted = !player.isMuted">
+        <button class="icon-btn" :title="player.isMuted || !player.volume ? '取消静音' : '静音'"
+          :aria-pressed="player.isMuted || !player.volume" @click="player.toggleMute()">
           <VolumeX v-if="player.isMuted || !player.volume" /><Volume2 v-else />
         </button>
         <input v-model.number="player.volume" :style="{ '--filled': player.volume * 100 + '%' }"
           type="range" aria-label="音量" min="0" max="1" step="0.01" />
       </div>
+      <SleepTimer />
       <button class="queue-toggle" title="播放队列" :aria-pressed="player.isQueueOpen" @click="player.isQueueOpen = !player.isQueueOpen">
         <ListMusic />{{ player.queue.length }}
       </button>
@@ -148,9 +155,14 @@ const repeatTitle = computed(() => {
 input[type=range] { height:1.25rem; flex:1; min-width:0; appearance:none; cursor:pointer; background:transparent; }
 input[type=range]::-webkit-slider-runnable-track { height:clamp(3px,.29vw,6px); border-radius:9px; background:linear-gradient(90deg,var(--accent) var(--filled),#4a485b var(--filled)); }
 input[type=range]::-webkit-slider-thumb { appearance:none; background:#f7f6ff; border-radius:50%; width:clamp(10px,.86vw,17px); aspect-ratio:1; margin-top:calc((clamp(3px,.29vw,6px) - clamp(10px,.86vw,17px)) / 2); }
-.tools { justify-content:flex-end; gap:clamp(12px,1.9vw,34px); }
-.volume { gap:.68vw; min-width:0; }
-.volume input { width:8.6vw; }
+/* 窄窗口先收紧间距和进度条两侧留白，给定时按钮、音量滑轨及多位数队列留出独立热区。 */
+.tools { justify-content:flex-end; gap:clamp(7px,2.25vw - 13px,28px); }
+.volume { gap:.45vw; min-width:0; }
+.volume .icon-btn { flex:none; }
+.volume input { width:8.6vw; min-width:44px; }
+@media (max-width:1050px) {
+  .player { grid-template-columns:minmax(0,1fr) 39% minmax(0,1fr); gap:1.45vw; }
+}
 .queue-toggle { font-weight:550; gap:.68vw; }
 .queue-toggle svg { width:var(--icon); height:var(--icon); }
 .quality { position:relative; min-width:4.65em; text-align:center; border:1px solid #bbb9cc; border-radius:6px; padding:.14em .58em; font-size:.97em; white-space:nowrap; }

@@ -1,19 +1,23 @@
-//! SQLite本地曲库，沿用已发布的第3版表结构，原位读取既有曲库。
+//! SQLite 本地曲库，在已发布的第 3 版曲库中追加独立的本机歌单表。
 //!
 //! 关键设计：
 //! - 路径可注入（`open_at`），测试严禁触碰真实用户配置目录；
 //! - 兼容已有的Python版 `library.db`，并在检测到初版Rust迁移建的旧列结构时自动平滑迁移；
 //! - 库内时间戳沿用Python版的Unix秒（REAL），对外传输模型统一转为Unix毫秒，兼容双向读取。
 
-use anyhow::{anyhow, Result};
-use rusqlite::{params, Connection};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use anyhow::{anyhow, Result};
+use rusqlite::{params, Connection};
+
 use crate::models::{
     is_plain_file_name, CachedTrackItem, DownloadTask, PlayHistoryItem, TaskAction, Video,
 };
+
+mod playlists;
+pub use playlists::PlaylistError;
 
 /// 既有曲库的user_version，变更表结构时需同时评估数据迁移。
 const SCHEMA_VERSION: i32 = 3;
@@ -99,6 +103,8 @@ impl LibraryDb {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "busy_timeout", 3000)?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        // SQLite 按连接开启外键，删除歌单时只级联清理该歌单成员。
+        conn.pragma_update(None, "foreign_keys", true)?;
 
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -120,7 +126,7 @@ impl LibraryDb {
         &self.db_path
     }
 
-    /// 幂等创建与Python版一致的全部表结构，并在遇到初版Rust旧表时无损迁移。
+    /// 幂等保留 Python 版曲库结构并扩展本机歌单，遇到初版 Rust 旧表时无损迁移。
     fn init_and_migrate_tables(&self) -> Result<()> {
         let conn = self.conn.lock().map_err(|_| anyhow!("数据库锁已损坏"))?;
 
@@ -303,6 +309,30 @@ impl LibraryDb {
                  keyword     TEXT PRIMARY KEY NOT NULL,
                  searched_at REAL NOT NULL DEFAULT 0
              );",
+        )?;
+        // 歌单无需修改历史、缓存或下载表。标识不复用，防止已删除歌单的旧请求命中新歌单。
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS local_playlists (
+                 id   INTEGER PRIMARY KEY AUTOINCREMENT,
+                 name TEXT NOT NULL UNIQUE
+             );
+             CREATE TABLE IF NOT EXISTS local_playlist_tracks (
+                 playlist_id INTEGER NOT NULL REFERENCES local_playlists(id) ON DELETE CASCADE,
+                 bvid        TEXT NOT NULL,
+                 cid         INTEGER NOT NULL,
+                 position    INTEGER NOT NULL,
+                 aid         INTEGER NOT NULL,
+                 title       TEXT NOT NULL,
+                 cover_url   TEXT NOT NULL,
+                 author      TEXT NOT NULL,
+                 owner_mid   INTEGER NOT NULL,
+                 page_number INTEGER NOT NULL,
+                 page_title  TEXT NOT NULL,
+                 duration    INTEGER NOT NULL,
+                 PRIMARY KEY (playlist_id, bvid, cid)
+             );
+             CREATE INDEX IF NOT EXISTS idx_local_playlist_order
+                 ON local_playlist_tracks (playlist_id, position);",
         )?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(())
@@ -823,14 +853,15 @@ fn decode_cached_track_row(
 
 #[cfg(test)]
 mod tests {
-    //! 使用沙箱路径验证Python库互通、初版Rust旧表自动迁移以及历史与索引读写。
+    //! 使用沙箱路径验证 Python 库互通、旧表迁移以及歌单、历史与缓存索引的独立读写。
 
-    use rusqlite::Connection;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use super::LibraryDb;
-    use crate::models::{CachedTrackItem, PlayHistoryItem};
+    use rusqlite::Connection;
+
+    use super::{LibraryDb, PlaylistError};
+    use crate::models::{CachedTrackItem, Page, PlayHistoryItem, PlaylistDirection, Video};
 
     /// 生成位于系统临时目录下的唯一沙箱目录。
     fn sandbox_dir(label: &str) -> PathBuf {
@@ -844,7 +875,161 @@ mod tests {
         ))
     }
 
-    /// Rust版必须无损读写Python版已创建的library.db，并保留首次cached_at。
+    /// 构造单分 P 快照，让分 P 编号与 cid、时长均不同，以识别元数据串用。
+    fn playlist_track(bvid: &str, cid: i64, page: i32) -> Video {
+        let duration = i64::from(page) * 30;
+        Video {
+            bvid: bvid.to_owned(),
+            aid: 40,
+            title: "测试合集".into(),
+            pic: "https://example.com/cover.jpg".into(),
+            owner_name: "作者".into(),
+            owner_mid: 9,
+            duration,
+            pages: vec![Page {
+                cid,
+                page,
+                part: format!("第{page}首"),
+                duration,
+            }],
+        }
+    }
+
+    /// 同视频不同分 P 和同 cid 不同视频必须独立，移除、调序和重启后保持原始分 P 数据。
+    #[test]
+    fn playlist_preserves_track_identity_and_order_across_restarts() {
+        use PlaylistDirection::{Down, Up};
+
+        let root = sandbox_dir("playlist_order");
+        let path = root.join("library.db");
+        let db = LibraryDb::open_at(path.clone()).unwrap();
+        let first = playlist_track("BV1a", 101, 1);
+        let second = playlist_track("BV1a", 102, 2);
+        let other = playlist_track("BV1b", 101, 3);
+        let mut with_total = second.clone();
+        with_total.duration = 3600;
+        let list = db
+            .create_playlist("  通勤  ", &[first.clone(), with_total, first.clone()])
+            .unwrap();
+        assert_eq!((list.name.as_str(), list.track_count), ("通勤", 2));
+        let id = list.id;
+        assert_eq!(
+            db.add_playlist_tracks(id, &[second.clone(), other.clone()]),
+            Ok(1)
+        );
+        assert_eq!(
+            db.add_playlist_tracks(id, std::slice::from_ref(&first)),
+            Ok(0)
+        );
+        assert_eq!(
+            db.get_playlist_tracks(id).unwrap(),
+            [first.clone(), second.clone(), other.clone()]
+        );
+        db.remove_playlist_track(id, "BV1a", 101).unwrap();
+        assert_eq!(
+            db.remove_playlist_track(id, "BV1a", 101),
+            Err(PlaylistError::MissingTrack)
+        );
+        db.move_playlist_track(id, "BV1b", 101, Up).unwrap();
+        db.move_playlist_track(id, "BV1b", 101, Up).unwrap();
+        assert_eq!(
+            db.get_playlist_tracks(id).unwrap(),
+            [other.clone(), second.clone()]
+        );
+        db.move_playlist_track(id, "BV1b", 101, Down).unwrap();
+        db.move_playlist_track(id, "BV1b", 101, Down).unwrap();
+        db.rename_playlist(id, "  夜间  ").unwrap();
+        drop(db);
+
+        let db = LibraryDb::open_at(path).unwrap();
+        let summaries = db.list_playlists().unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].name, "夜间");
+        assert_eq!(summaries[0].track_count, 2);
+        assert_eq!(db.get_playlist_tracks(id).unwrap(), [second, other]);
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// 名称校验与唯一约束覆盖新建和改名，任何无效分 P 都必须回滚整批操作。
+    #[test]
+    fn playlist_validates_names_and_rolls_back_invalid_batches() {
+        use PlaylistError::{DuplicateName, InvalidName, InvalidTrack};
+
+        let root = sandbox_dir("playlist_validation");
+        let db = LibraryDb::open_at(root.join("library.db")).unwrap();
+        assert_eq!(db.create_playlist("　 ", &[]), Err(InvalidName));
+        assert_eq!(db.create_playlist(&"歌".repeat(61), &[]), Err(InvalidName));
+        let empty = db.create_playlist(&"歌".repeat(60), &[]).unwrap();
+        assert_eq!(empty.track_count, 0);
+        let list = db.create_playlist("我的", &[]).unwrap();
+        assert_eq!(db.create_playlist(" 我的 ", &[]), Err(DuplicateName));
+        assert_eq!(db.rename_playlist(empty.id, " 我的 "), Err(DuplicateName));
+        assert_eq!(db.rename_playlist(empty.id, "一\n二"), Err(InvalidName));
+
+        let valid = playlist_track("BV1a", 101, 1);
+        let mut missing = valid.clone();
+        missing.pages.clear();
+        let mut multiple = valid.clone();
+        multiple
+            .pages
+            .push(playlist_track("BV1a", 102, 2).pages.remove(0));
+        let mut negative = valid.clone();
+        negative.pages[0].duration = -1;
+        for invalid in [
+            missing,
+            multiple,
+            negative,
+            playlist_track("", 101, 1),
+            playlist_track(" BV1a ", 101, 1),
+            playlist_track("BV1a", 0, 1),
+            playlist_track("BV1a", 102, 0),
+        ] {
+            let batch = [valid.clone(), invalid];
+            assert_eq!(db.create_playlist("整批新增", &batch), Err(InvalidTrack));
+            assert_eq!(db.add_playlist_tracks(list.id, &batch), Err(InvalidTrack));
+        }
+        assert!(db.get_playlist_tracks(list.id).unwrap().is_empty());
+        assert_eq!(db.list_playlists().unwrap(), [list, empty]);
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// 删除只级联目标成员，迟到的追加操作不能落在其他同名歌单上。
+    #[test]
+    fn playlist_deletion_is_scoped_and_does_not_reuse_ids() {
+        let root = sandbox_dir("playlist_delete");
+        let db = LibraryDb::open_at(root.join("library.db")).unwrap();
+        let tracks = [playlist_track("BV1a", 101, 1)];
+        let keep = db.create_playlist("保留", &tracks).unwrap();
+        let deleted = db.create_playlist("重建", &tracks).unwrap().id;
+        db.delete_playlist(deleted).unwrap();
+        let new = db.create_playlist("重建", &[]).unwrap();
+        assert_ne!(new.id, deleted);
+        assert_eq!(
+            db.get_playlist_tracks(deleted),
+            Err(PlaylistError::MissingPlaylist)
+        );
+        assert_eq!(
+            db.add_playlist_tracks(deleted, &tracks),
+            Err(PlaylistError::MissingPlaylist)
+        );
+        assert_eq!(db.get_playlist_tracks(keep.id).unwrap(), tracks);
+        assert_eq!(db.list_playlists().unwrap(), [new, keep]);
+        let rows: usize = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM local_playlist_tracks", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(rows, 1);
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Rust 版必须无损读写 Python 版已创建的曲库，增删本机歌单也不得影响历史和缓存。
     #[test]
     fn interoperates_with_python_library_schema() {
         let root = sandbox_dir("py_compat");
@@ -914,6 +1099,16 @@ mod tests {
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].played_at, 1_700_000_100_000);
         assert_eq!(db.get_search_history().unwrap(), vec!["周杰伦"]);
+
+        // 已有曲库首次打开即可使用歌单，删除同一分 P 所在的歌单不会删掉原始索引或文件。
+        assert!(db.list_playlists().unwrap().is_empty());
+        let playlist = db
+            .create_playlist("歌单", &[playlist_track("BV1py", 1001, 1)])
+            .unwrap();
+        db.delete_playlist(playlist.id).unwrap();
+        assert_eq!(db.get_play_history().unwrap(), history);
+        assert_eq!(db.get_cached_tracks(&cache_dir).unwrap(), cached_after);
+        assert!(cache_dir.join("py001.m4a").exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }
