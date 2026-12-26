@@ -49,9 +49,10 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: 运行前端回归测试
         run: node --test tests/*.test.ts
-      # Tauri 的 beforeBuildCommand 会执行 pnpm build，构建环境不注入证书或公证凭据。
+      # 直接调用 pnpm 安装的本地 CLI，避免 pnpm 11 吞掉传给 Cargo 的参数分隔符。
+      # Tauri 的 beforeBuildCommand 会执行 pnpm build，显式跳过打包签名。
       - name: 构建桌面安装包
-        run: pnpm tauri build --ci --target ${{ matrix.target }} --bundles ${{ matrix.bundle }} -- --locked
+        run: node node_modules/@tauri-apps/cli/tauri.js build --ci --no-sign --target ${{ matrix.target }} --bundles ${{ matrix.bundle }} -- --locked
       - name: 上传安装包
         uses: actions/upload-artifact@v6
         with:
