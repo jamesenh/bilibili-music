@@ -1,8 +1,40 @@
 # BiliMusic
 
-BiliMusic 是一款基于 Tauri 2、Rust、Vue 3 和 TypeScript 的 B 站音乐桌面客户端。可以搜索音乐视频，把多 P 合集当作歌单，按分 P 选曲、缓存和播放。仓库根目录就是完整工程，以下命令均从这里执行。
+BiliMusic 是一款把 **B 站多 P 合集当作歌单** 的桌面音乐播放器。搜到一场演唱会或一张专辑后，你可以直接从喜欢的那首开始听，也可以挑几首加入自己的歌单，缓存后离线播放。
 
-## 快速启动
+**[下载 Windows x64 安装包](https://github.com/jamesenh/bilibili-music/releases/download/v0.1.0/BiliMusic_0.1.0_x64-setup.exe)** · [所有版本](https://github.com/jamesenh/bilibili-music/releases) · [云存储设置](#云存储) · [从源码运行](#从源码运行)
+
+![BiliMusic 音乐发现首页，包含精选合集、音乐分类、最近播放和底部播放条](docs/screenshots/discover.png)
+
+## 主要功能
+
+| 想做什么 | 在 BiliMusic 里怎么做 |
+| --- | --- |
+| 从合集中挑歌 | 按 **Ctrl+K** 搜索歌名、歌手或合集，打开选集后按曲名筛选。每个分 P 都有独立的时长、播放记录和缓存。 |
+| 整理自己的歌单 | 从不同合集中勾选单曲，加入同一张本机歌单。支持调整顺序、自动去重和整张播放。登录后也能只读浏览自己的 B 站收藏夹。 |
+| 离线听歌 | 播放时自动缓存音频，也可以一键缓存整张合集。在「本地缓存」里查看进度、暂停或继续任务。 |
+| 在后台播放 | 支持顺序、随机、列表循环和单曲循环。用系统媒体键或托盘切歌，睡前可以设置「本首播完」或定时暂停。 |
+| 换台电脑接着听 | 将歌曲、曲目信息和封面上传到自己的 Cloudflare R2 存储桶。另一台电脑连接同一目录即可直接播放，也可以按需开启自动上传。 |
+
+## 界面预览
+
+| 从多 P 合集中选曲 | 查看和调整播放队列 |
+| :---: | :---: |
+| [![在选集窗口按曲名筛选，勾选需要添加到歌单的分 P](docs/screenshots/parts.png)](docs/screenshots/parts.png) | [![侧边播放队列显示每首歌的封面、作者和时长](docs/screenshots/queue.png)](docs/screenshots/queue.png) |
+
+截图使用当前版本的界面和离线示例数据。点击图片可查看大图。
+
+## 安装与首次播放
+
+1. 在 [Releases](https://github.com/jamesenh/bilibili-music/releases) 下载 Windows x64 的 `-setup.exe` 安装包。当前版本未签名，系统可能显示安全提示。
+2. 打开客户端，按 **Ctrl+K** 搜索，或从「音乐发现」选择一个主题。
+3. 点击封面或双击列表行开始播放。要从指定曲目开始，点击「查看选集/分 P」再选歌。
+
+本机歌单无需登录。浏览 B 站收藏夹时，按[账号同步与检测](#账号同步与检测)中的说明导入登录状态。云存储可单独配置。
+
+## 从源码运行
+
+桌面客户端使用 Tauri 2、Rust、Vue 3 和 TypeScript。以下命令均在仓库根目录执行。
 
 准备 Node.js 22.15 或更新的兼容版本、pnpm 和 Rust 工具链。Windows 还需要 Visual Studio C++ Build Tools、Windows SDK 和 WebView2。仓库保留了 `pnpm-lock.yaml` 和 `src-tauri/Cargo.lock`。
 
@@ -10,8 +42,6 @@ BiliMusic 是一款基于 Tauri 2、Rust、Vue 3 和 TypeScript 的 B 站音乐�
 pnpm install --frozen-lockfile
 pnpm tauri dev
 ```
-
-启动桌面客户端后，按 **Ctrl+K** 搜索，点击曲目封面或双击列表行播放，点击分 P 按钮挑选合集中的单曲。发现页展示本地插画和主题搜索入口，点击横幅后先选定目标合集，再播放或缓存。最近播放、缓存及收藏夹展示实际数据。
 
 `pnpm dev` 仅用于浏览器样式预览，默认地址为 `http://localhost:1420`。该模式使用演示数据和模拟播放进度，预览歌单在刷新后清空。桌面验收需要使用 WebView2 或相应平台的桌面运行时。
 
@@ -47,6 +77,10 @@ pnpm tauri dev
 ## 云存储
 
 首个支持的服务是 **Cloudflare R2**。在不同电脑上连接同一个桶和目录即可共享歌曲。每台电脑分别设置访问权限和自动缓存开关，歌曲清单、歌曲资料和封面直接从云端读取，换电脑无需复制原来的曲库、缓存或配置文件。
+
+![云存储界面，展示云端歌曲、作者、时长、文件大小和自动缓存开关](docs/screenshots/cloud.png)
+
+上图以示例目录展示开启自动缓存后的界面。首次连接时开关默认关闭。本机歌单的排序、播放历史和播放进度不会随歌曲上传。
 
 1. 在 Cloudflare 准备一个默认辖区的 R2 存储桶，按 [R2 的 S3 配置指南](https://developers.cloudflare.com/r2/get-started/s3/) 创建仅限该桶的访问密钥。播放需要对象只读权限，上传需要对象读写权限。无需公开桶或部署 Worker。
 2. 在桌面客户端左栏打开「云存储」，填写 Cloudflare 账户 ID、桶名、Access Key ID 和 Secret Access Key。可选填目录前缀，例如 `音乐/现场`，留空访问整个桶。点击「连接云盘」后，客户端列出该目录及其子目录的歌曲。密钥只在本次运行中使用，不写入偏好、会话、曲库或诊断日志。关闭到托盘时连接仍在，断开或彻底退出后需重新连接。
