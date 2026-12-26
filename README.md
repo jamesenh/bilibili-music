@@ -44,6 +44,36 @@ pnpm tauri dev
 
 歌单保存在本机，无需登录，不随账号切换，也不会写入 B 站收藏夹。添加曲目只保存分 P 信息，离线播放需要已有缓存。删除歌单需确认，当前播放队列、缓存文件和播放历史都会保留。
 
+## 云存储
+
+首个支持的服务是 **Cloudflare R2**。在不同电脑上连接同一个桶和目录即可共享歌曲。每台电脑分别设置访问权限和自动缓存开关，歌曲清单、歌曲资料和封面直接从云端读取，换电脑无需复制原来的曲库、缓存或配置文件。
+
+1. 在 Cloudflare 准备一个默认辖区的 R2 存储桶，按 [R2 的 S3 配置指南](https://developers.cloudflare.com/r2/get-started/s3/) 创建仅限该桶的访问密钥。播放需要对象只读权限，上传需要对象读写权限。无需公开桶或部署 Worker。
+2. 在桌面客户端左栏打开「云存储」，填写 Cloudflare 账户 ID、桶名、Access Key ID 和 Secret Access Key。可选填目录前缀，例如 `音乐/现场`，留空访问整个桶。点击「连接云盘」后，客户端列出该目录及其子目录的歌曲。密钥只在本次运行中使用，不写入偏好、会话、曲库或诊断日志。关闭到托盘时连接仍在，断开或彻底退出后需重新连接。
+3. 点击「上传文件」可多选本机音频。「一键上传缓存」会按当前缓存列表依次上传全部已缓存的音轨，旁边的箭头可挑选单首。**只上传你有权存储的音频**。单个文件上限为 512 MiB。上传直接写入所选目录，同名对象跳过，保留云端原件。缓存使用分 P 曲名和原缓存摘要命名，区分同一视频的不同分 P、编码和音质。
+4. 上传期间可切换页面，失败后可从失败项重试，取消后续会等待当前文件完成。上传完成后自动更新列表，其他客户端写入的歌曲可用「刷新」载入。支持 MP3、M4A、AAC、FLAC、OGG、OPUS、WAV，实际可播放的编码取决于系统 WebView。
+5. 点击播放图标、双击一行或选择「播放全部」即可从云盘开播并替换当前队列。播放器按需读取 1 MiB 分段，可拖动进度。分段只在临时文件中短暂保留，不写入 B 站缓存索引、历史或本机歌单。断开连接会停止云盘播放并移除队列里的云盘曲目，保留普通曲目。
+
+R2 访问使用独立的 [S3 兼容接口](https://developers.cloudflare.com/r2/api/s3/api/)，只支持默认辖区的账户入口。前缀是客户端筛选范围，实际访问权限由密钥决定。单次最多读取 256 页、10 万个对象，超出时请缩小目录。列表和分段读取会产生相应的 R2 请求。
+
+### 自动缓存播放的歌曲
+
+连接后可在「云存储」打开「自动缓存」，默认关闭。开关按这台电脑上的服务、账户、桶和目录单独记忆。更换设备后需单独选择是否开启。开启后，B 站曲目**成功开播**时才会把对应分 P 的实际音轨、歌曲资料和可用封面排入后台上传，已命中本机缓存的曲目也适用。只播放云端歌曲、只下载没有开播或开播前取消都不会触发自动上传。不会补传之前的播放历史。
+
+自动任务与手动上传共用串行队列。网络或权限异常会暂停后续任务，可回到「云存储」重试。关闭开关会移除尚未开始的自动任务，正在传输的曲目会等待本次上传结束。断开连接会撤销该连接的任务，云端已有内容会保留。其他电脑重新进入「云存储」或点击「刷新」即可看到新歌。
+
+### 云端文件结构与迁移
+
+每首歌曲独立保存，客户端按目录列举音频，不依赖某台电脑维护总歌单。这样多台电脑分别添加歌曲时不会互相覆盖整份索引。以 `现场.m4a` 为例，迁移或改名时请保持下列文件相邻并一起处理。
+
+| 对象 | 内容 |
+| --- | --- |
+| `现场.m4a` | 原始音频，保留编码和文件内嵌的标签 |
+| `现场.m4a.bilimusic.json` | 版本、曲名、作者、单曲时长和字节数。B 站缓存还保留视频标识、分 P、合集标题、音质和编码 |
+| `现场.m4a.bilimusic.cover` | 可用封面的图片字节，支持不超过 2 MiB 的静态 JPEG、PNG、WebP。没有可用封面时显示占位图 |
+
+手动选择的音频会通过临时文件读取内嵌标签，上传结束后释放。B 站封面只在上传时从受信图片节点读取，播放时直接从云存储取图。旧版或其他工具上传的裸音频仍可按文件名播放。若要补齐缺少的配套资料，请重新上传同名原文件或原缓存。客户端会先分段比对音频，内容一致才会补传，内容不同则跳过。没有原始资料的文件无法凭空恢复作者或封面。
+
 ## Windows 构建
 
 ```sh
@@ -81,7 +111,7 @@ Windows 上的用户数据仍使用下列位置。更新客户端或移动项目
 | 内容 | 位置 |
 | --- | --- |
 | 曲库、自定义歌单、缓存索引、下载任务及历史 | `%APPDATA%\BiliMusic\library.db` |
-| 播放偏好和各账号的收藏夹显示设置 | `%APPDATA%\BiliMusic\config.json` |
+| 播放偏好、各账号的收藏夹显示设置及各云存储目录的自动缓存开关 | `%APPDATA%\BiliMusic\config.json` |
 | 登录会话 | `%APPDATA%\BiliMusic\session.json` |
 | 本地音频 | `%LOCALAPPDATA%\BiliMusic\Cache` |
 | 桌面日志 | `%LOCALAPPDATA%\BiliMusic\Logs\Rust` |
@@ -98,6 +128,8 @@ Windows 上的用户数据仍使用下列位置。更新客户端或移动项目
 | [playback_tray.rs](src-tauri/src/playback_tray.rs)、[tray_state.rs](src-tauri/src/tray_state.rs) | 原生播放菜单、主窗口留存与恢复、系统菜单文案 |
 | [useAccount.ts](src/composables/useAccount.ts)、[system_browser.rs](src-tauri/src/system_browser.rs) | 账号检测、手动导入和系统默认浏览器启动 |
 | [usePlaylists.ts](src/composables/usePlaylists.ts)、[playlists.rs](src-tauri/src/db/playlists.rs) | 本机歌单的读取、编辑、曲目顺序和 SQLite 事务 |
+| [R2Page.vue](src/components/R2Page.vue)、[useR2Drive.ts](src/composables/useR2Drive.ts)、[r2](src-tauri/src/r2/) | 云存储入口、私有桶连接、S3 签名、云端清单、自动与手动上传及受控播放 |
+| [cloud_library.rs](src-tauri/src/cloud_library.rs)、[cloud_media.rs](src-tauri/src/cloud_media.rs) | 服务商无关的云端歌曲资料格式、音频标签提取和封面校验 |
 | [src/services/tauriBridge.ts](src/services/tauriBridge.ts)、[src/types/](src/types/) | Tauri 命令调用与前后端数据契约 |
 | [src-tauri/src/lib.rs](src-tauri/src/lib.rs)、[commands.rs](src-tauri/src/commands.rs) | 依赖组装、桌面命令和本地音频授权 |
 | [src-tauri/src/](src-tauri/src/) | 模型与解析、HTTP 客户端、音频解析、串行下载及本地存储 |
@@ -133,6 +165,10 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml --test desktop_smoke --
 ```
 
 使用同一个 `BILIMUSIC_TEST_M4A` 单独运行 `cargo test --locked --manifest-path src-tauri/Cargo.toml --test playlist_smoke -- --ignored --nocapture`。测试通过真实窗口创建歌单、加入同一视频的两个分 P、调整顺序并播放，随后检查移除、改名和删除操作，以及队列、历史和缓存是否保留。
+
+### Windows 云存储
+
+先执行 `pnpm build` 并按上节设置 `BILIMUSIC_TEST_M4A`，单独运行 `cargo test --locked --manifest-path src-tauri/Cargo.toml --test r2_smoke -- --ignored --nocapture`。使用调试构建的 WebView2、隔离曲库和本机回环桶，验证异机歌曲资料与封面、手动上传、同名跳过、多片文件上传、点播、跨段拖动、断开和跨页面的自动缓存。测试使用动态生成的占位凭据，不连接真实 R2 或 B 站账号。
 
 ### 只读账号与网络
 

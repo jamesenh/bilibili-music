@@ -1,5 +1,5 @@
 /**
- * 音乐与 B 站数据模型契约。
+ * 音乐、B 站和云存储的数据模型契约。
  * 全量与 Rust 侧 `#[serde(rename_all = "camelCase")]` 序列化字段保持一致，
  * 并沿用多P领域铁律：展示时长与播放 cid 一律取分P自身。
  */
@@ -14,6 +14,8 @@ export interface Page {
 
 /** 表示视频元数据，pages 由详情接口补全。 */
 export interface Video {
+  /** 仅云盘队列携带对象标识，禁止将其当作 B 站视频解析。 */
+  r2Id?: string
   bvid: string
   aid: number
   title: string
@@ -26,6 +28,61 @@ export interface Video {
   cachedQuality?: number
   /** 仅供本机歌单队列选档，按同一分 P 的可用缓存记录生成，不持久化。 */
   playlistQualities?: readonly number[]
+}
+
+/** R2 目的地的公开部分，空前缀代表桶根目录。 */
+interface R2Location {
+  /** Cloudflare 账户标识。 */
+  accountId: string
+  /** 默认辖区的私有桶名。 */
+  bucket: string
+  /** 已连接时，非空目录统一以斜线结尾。 */
+  prefix: string
+}
+
+/** 活跃连接的公开摘要，兼容没有自动缓存设置的旧响应。 */
+export interface R2Status extends R2Location {
+  /** 本次连接专用的随机标识，用于拒绝上次连接中排队的自动上传。 */
+  connectionId?: string
+  /** 当前电脑是否明确允许将新开播的 B 站曲目上传到此目录。 */
+  autoCache?: boolean
+}
+
+/** 仅连接命令接收一次完整配置，禁止持久化或打印该对象。 */
+export interface R2Config extends R2Location {
+  /** 限定到目标桶的 S3 访问密钥标识。 */
+  accessKeyId: string
+  /** 仅由桌面端在本次连接中用于请求签名。 */
+  secretAccessKey: string
+}
+
+/** 云存储统一返回的歌曲信息，展示不依赖本机曲库或 B 站。 */
+export interface CloudTrack {
+  /** 按存储位置和完整对象键区分队列项。 */
+  id: string
+  /** 含目录的原始对象名，仅用于展示和筛选。 */
+  key: string
+  /** 从云端资料读取曲名，旧文件回退为文件名。 */
+  title: string
+  /** 云端保存的作者，未知时为空。 */
+  artist?: string
+  /** 曲目自身的秒数，未知时由播放器补齐。 */
+  duration?: number
+  /** 授权的图片标识，不把云盘内容当作远端地址。 */
+  coverId?: string
+  /** 服务器列出的对象字节数。 */
+  sizeBytes: number
+}
+
+/** R2 作为第一个存储服务，沿用通用歌曲信息。 */
+export type R2Track = CloudTrack
+
+/** 受控本地协议一次只授权当前点播的文件。 */
+export interface R2Audio {
+  /** 当前播放的本地文件标识，切歌后立即失效。 */
+  localPath: string
+  /** 传给 convertFileSrc 的本地协议名。 */
+  protocol: string
 }
 
 /** 本机歌单的侧栏摘要，曲目只在进入歌单时加载。 */

@@ -27,6 +27,12 @@ dirs = "5"
 anyhow = "1"
 futures-util = "0.3"
 urlencoding = "2.1"
+# 复用锁文件中的实现完成 R2 S3 签名、UTC 请求时间和分页清单解析。
+ring = "0.17.14"
+time = "0.3.55"
+quick-xml = { version = "0.42.0", features = ["serialize"] }
+# 仅在用户选择本机音频上传时提取内嵌曲名、作者、时长和封面，不转码或改写原文件。
+lofty = "0.26.0"
 
 # 仅在支持后台窗口恢复的平台启用 Tauri 已锁定的托盘功能，避免改变 Linux 的系统库要求。
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]

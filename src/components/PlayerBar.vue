@@ -1,5 +1,5 @@
 <script setup lang="ts">
-/** 展示播放进度、定时暂停和播放控件，音量、音质和切歌统一交给共享仓库。 */
+/** 展示当前曲目的封面、作者和进度，云存储按原文件播放。 */
 import { ref, computed, watch } from 'vue'
 import {
   Play,
@@ -41,8 +41,8 @@ const progressPercent = computed(() => {
   return Math.max(0, Math.min(100, (current / player.duration) * 100))
 })
 
-/** 切歌时取消拖动预览，避免沿用上一首的进度。 */
-watch(() => player.currentPage?.cid, () => { isDragging.value = false })
+/** 不同 R2 单曲的占位 cid 相同，切歌时按曲目标识和分 P 共同重置拖动预览。 */
+watch([() => player.currentVideo?.bvid, () => player.currentPage?.cid], () => { isDragging.value = false })
 
 /** 拖动过程中只更新界面，提交时一次性定位到目标时间。 */
 function scrub(event: Event, commit: boolean) {
@@ -83,7 +83,7 @@ const repeatTitle = computed(() => {
           </button>
         </div>
       </div>
-      <button v-if="player.currentPage" class="icon-btn shrink-0" title="将当前曲目添加到歌单" @click="emit('add-to-playlist')"><ListPlus /></button>
+      <button v-if="player.currentPage && !player.currentVideo?.r2Id" class="icon-btn shrink-0" title="将当前曲目添加到歌单" @click="emit('add-to-playlist')"><ListPlus /></button>
     </section>
     <section class="transport">
       <div class="controls">
@@ -110,7 +110,8 @@ const repeatTitle = computed(() => {
       </div>
     </section>
     <section class="tools">
-      <label class="quality" :title="'切换音质 · ' + (QUALITY_OPTIONS.find(q => q.id === (player.actualQualityId || player.quality))?.label || '自动')">
+      <span v-if="player.currentVideo?.r2Id" class="text-neutral-400 whitespace-nowrap" title="播放云存储原文件">原音</span>
+      <label v-else class="quality" :title="'切换音质 · ' + (QUALITY_OPTIONS.find(q => q.id === (player.actualQualityId || player.quality))?.label || '自动')">
         {{ QUALITY_OPTIONS.find(q => q.id === player.quality)?.label.split(' ')[1] }}
         <select aria-label="选择音质" :value="player.quality" @change="changeQuality">
           <option v-for="q in QUALITY_OPTIONS" :key="q.id" :value="q.id">{{ q.label }}</option>

@@ -1,5 +1,5 @@
 /**
- * 集中管理播放队列、本地音频播放与切歌并发隔离。
+ * 集中管理播放队列、本地与云存储音频播放，以及本机缓存开播通知与切歌隔离。
  *
  * 切歌安全机制：每次调用 `playVideo` 都会递增 `activePlayToken` 并取消后端未完成的
  * 解析/下载任务，所有异步阶段返回后先校验令牌，防止旧请求的回调污染当前播放状态。
@@ -7,11 +7,12 @@
 import { defineStore } from 'pinia'
 import { ref, computed, watch, nextTick, onScopeDispose } from 'vue'
 import { convertFileSrc } from '@tauri-apps/api/core'
-import type { Video, Page, PlayMode, AudioQuality, QueueItem, Preferences } from '@/types/music'
+import type { Video, Page, PlayMode, AudioQuality, CachedTrackItem, QueueItem, Preferences } from '@/types/music'
 import {
   isTauri,
   apiGetVideoDetail,
   apiResolveAudio,
+  apiResolveR2Audio,
   apiCancelResolveAudio,
   apiRecordHistory,
   apiReportDecodeError,
@@ -28,7 +29,7 @@ function formatErrorMessage(err: unknown, fallback: string): string {
   return fallback
 }
 
-/** 在窗口、系统媒体会话和托盘之间共享同一份播放状态与队列。 */
+/** 共享窗口和系统控件的播放状态，只有成功开播的本机音频会触发缓存通知。 */
 export const usePlayerStore = defineStore('player', () => {
   // 当前播放
   const currentVideo = ref<Video | null>(null)
@@ -38,6 +39,8 @@ export const usePlayerStore = defineStore('player', () => {
   const isResolving = ref<boolean>(false)
   const lastError = ref<string>('')
   const lastCacheUpdatedAt = ref<number>(0)
+  /** 本次成功开播的纯文件名和分 P 曲名，每次重新点播都发布新快照，初始为空。 */
+  const lastPlayedCache = ref<Pick<CachedTrackItem, 'fileName' | 'title'> | null>(null)
   /** 历史入库后通知首页更新，避免先刷新再写入导致缺少第一条。 */
   const lastHistoryUpdatedAt = ref(0)
 
@@ -117,7 +120,7 @@ export const usePlayerStore = defineStore('player', () => {
     pendingSave = setTimeout(flushPreferences, 250)
   })
 
-  // HTML5 Audio 原生实例（在 Tauri 中播放经 asset:// 授权的本地缓存 .m4a 文件）
+  /** 只将桌面端授权的本地资源交给音频元素，不向 WebView 下发云盘凭据或远端地址。 */
   const audioElement = typeof Audio !== 'undefined' ? new Audio() : null
 
   if (audioElement) {
@@ -132,8 +135,15 @@ export const usePlayerStore = defineStore('player', () => {
     })
 
     audioElement.addEventListener('loadedmetadata', () => {
+      if (!currentVideo.value || !audioElement.src) return
       if (audioElement.duration && !isNaN(audioElement.duration) && isFinite(audioElement.duration)) {
         duration.value = audioElement.duration
+        // 旧版云端对象可能未保存时长，等解码器读出实际时长后再排除已播完的位置。
+        if (currentVideo.value.r2Id && restored?.lastBvid === currentVideo.value.bvid &&
+          restored.lastCid === currentPage.value?.cid) {
+          const resume = restored.lastPositionMs / 1000
+          if (resume > 0 && resume < duration.value) seek(resume)
+        }
       }
     })
 
@@ -151,6 +161,10 @@ export const usePlayerStore = defineStore('player', () => {
       // 清空 src 触发的空错误不向用户报错
       if (!currentVideo.value || !audioElement.src) return
       isPlaying.value = false
+      if (currentVideo.value.r2Id) {
+        resetFailedR2Source()
+        return
+      }
       void apiReportDecodeError().catch(() => {})
       lastError.value = '本地音频解码或读取失败，请确认缓存文件与资产协议授权正常'
     })
@@ -203,15 +217,44 @@ export const usePlayerStore = defineStore('player', () => {
     return token === activePlayToken
   }
 
+  /** 释放旧音源，防止切歌或取消授权后再次按播放键恢复已经失效的地址。 */
+  function releaseAudio(): void {
+    if (!audioElement || !isTauri()) return
+    audioElement.pause()
+    audioElement.removeAttribute('src')
+    audioElement.load()
+  }
+
+  /** 命令只返回安全的中文提示，WebView 原生异常可能携带请求详情，不能原样显示。 */
+  function resetFailedR2Source(error?: unknown): void {
+    releaseAudio()
+    lastError.value = typeof error === 'string' && error.trim() ? error : '云存储（R2）音频读取或解码失败，请检查网络和音频格式后重试'
+  }
+
+  /** 云盘快照必须自带完整标识和单曲，阻止残缺的云盘数据落入 B 站详情或音轨接口。 */
+  function canPlaySource(video: Video): boolean {
+    if (video.r2Id === undefined && !video.bvid.startsWith('R2')) return true
+    if (!video.r2Id?.trim() || video.pages?.length !== 1) {
+      lastError.value = '云存储曲目信息不完整，请刷新列表'
+      return false
+    }
+    if (!isTauri() || !audioElement) {
+      lastError.value = '请在桌面客户端播放云存储曲目'
+      return false
+    }
+    return true
+  }
+
   /**
-   * 补全分P、更新队列并解析本地音频后开播。
+   * 按音源分别请求云端对象或解析 B 站分 P，通过授权协议开播后通知本机缓存订阅者。
    * 若中途用户再次切歌，本轮滞后结果会被静默丢弃。
-   * @param video 视频详情、单分 P 快照或待补详情的列表项。
+   * @param video 视频详情、单分 P 快照、云盘单曲或待补详情的 B 站列表项。
    * @param pageIndex 视频内从零开始的数组下标，单分 P 快照始终传 0。
    * @param followPage 已确定队列入口时跳过入队，避免重排歌单或插入合集中的后续分 P。
    * @param overrideQuality 手动选择的音质标识，为空时沿用缓存档位或播放偏好。
    */
   async function playVideo(video: Video, pageIndex = 0, followPage = false, overrideQuality?: number): Promise<void> {
+    if (!canPlaySource(video)) return
     const token = ++activePlayToken
     pausedByControl = false
     lastError.value = ''
@@ -223,12 +266,7 @@ export const usePlayerStore = defineStore('player', () => {
     }
 
     // 切歌前立即暂停旧音频并通知后端取消上一轮下载，避免旧声道串音或继续占带宽
-    if (audioElement && isTauri()) {
-      audioElement.pause()
-      // 新曲解析失败时也不能让恢复播放按钮重新播出旧曲。
-      audioElement.removeAttribute('src')
-      audioElement.load()
-    }
+    releaseAudio()
     // 先发取消请求，已有详情的曲目可同步更新选中位置，避免快速切歌沿用旧合集的分 P。
     const cancelling = isTauri() ? apiCancelResolveAudio().catch(() => {}) : undefined
 
@@ -236,6 +274,12 @@ export const usePlayerStore = defineStore('player', () => {
 
     // 1. 如果分P未获取（如搜索结果或收藏夹直接点击），先补全真实分P与 cid
     if (!targetVideo.pages || targetVideo.pages.length === 0) {
+      // 旧云盘来源已释放，此时断开云盘也不应取消新曲目的 B 站详情查询。
+      if (currentVideo.value?.r2Id) {
+        currentVideo.value = null
+        currentTime.value = 0
+        duration.value = 0
+      }
       isResolving.value = true
       try {
         // 详情需要额外接口请求，快速切歌时先排除已失效的选择。
@@ -264,6 +308,7 @@ export const usePlayerStore = defineStore('player', () => {
     const targetPage = targetVideo.pages[safePageIndex]
 
     currentVideo.value = targetVideo
+    actualQualityId.value = null
     currentPageIndex.value = safePageIndex
     duration.value = targetPage.duration || 0
     currentTime.value = 0
@@ -288,27 +333,33 @@ export const usePlayerStore = defineStore('player', () => {
       }
     }
 
-    // 2. 解析/下载到本地缓存并通过 asset:// 播放本地文件
+    // 2. 云盘只向命令传递不透明标识，两种来源都只播放后端授权的资源。
     if (isTauri() && audioElement) {
       isResolving.value = true
       try {
         // 解析必须等上一次取消完成，否则可能误取消新曲目。
         await cancelling
         if (!isCurrentToken(token)) return
-        const resolved = await apiResolveAudio(targetVideo, safePageIndex, overrideQuality ?? playbackQuality(targetVideo, quality.value))
+        const resolved = targetVideo.r2Id
+          ? await apiResolveR2Audio(targetVideo.r2Id)
+          : await apiResolveAudio(targetVideo, safePageIndex, overrideQuality ?? playbackQuality(targetVideo, quality.value))
         if (!isCurrentToken(token)) return
         if (!resolved) {
           // 后端因新切歌已取消当前任务，静默结束
           return
         }
 
-        actualQualityId.value = resolved.qualityId
-        const assetUrl = convertFileSrc(resolved.localPath)
-        audioElement.src = assetUrl
-        // 只对本次启动首次点播且分P完全匹配的曲目续播，已经结束的曲目从头播放。
-        const resume = restored?.lastBvid === targetVideo.bvid && restored.lastCid === targetPage.cid
-          ? restored.lastPositionMs / 1000 : 0
-        audioElement.currentTime = resume < targetPage.duration ? resume : 0
+        if ('protocol' in resolved) {
+          audioElement.src = convertFileSrc(resolved.localPath, resolved.protocol)
+          audioElement.currentTime = 0
+        } else {
+          actualQualityId.value = resolved.qualityId
+          audioElement.src = convertFileSrc(resolved.localPath)
+          // 只对本次启动首次点播且分P完全匹配的曲目续播，已经结束的曲目从头播放。
+          const resume = restored?.lastBvid === targetVideo.bvid && restored.lastCid === targetPage.cid
+            ? restored.lastPositionMs / 1000 : 0
+          audioElement.currentTime = resume < targetPage.duration ? resume : 0
+        }
         currentTime.value = audioElement.currentTime
         await audioElement.play()
 
@@ -318,6 +369,14 @@ export const usePlayerStore = defineStore('player', () => {
 
         restored = null
         isPlaying.value = !audioElement.paused
+        // 云盘曲目没有可供 B 站重新解析的 bvid、cid，不写入该曲库的历史或缓存索引。
+        if ('protocol' in resolved) return
+        // 播放成功和缓存落盘是不同事件。缓存命中也可触发自动上传，解析失败、迟到或已暂停均不触发。
+        // 只传递文件名，由桌面端按曲库重新核对，绝不把本地绝对路径作为上传参数。
+        const fileName = resolved.localPath.split(/[\\/]/).pop()
+        if (fileName && isPlaying.value && !audioElement.error) {
+          lastPlayedCache.value = { fileName, title: targetPage.part || targetVideo.title }
+        }
         if (!resolved.fromCache) {
           lastCacheUpdatedAt.value = Date.now()
         }
@@ -337,7 +396,8 @@ export const usePlayerStore = defineStore('player', () => {
       } catch (err) {
         if (!isCurrentToken(token)) return
         isPlaying.value = false
-        lastError.value = formatErrorMessage(err, '音频解析或播放失败')
+        if (targetVideo.r2Id) resetFailedR2Source(err)
+        else lastError.value = formatErrorMessage(err, '音频解析或播放失败')
       } finally {
         if (isCurrentToken(token)) {
           isResolving.value = false
@@ -350,12 +410,13 @@ export const usePlayerStore = defineStore('player', () => {
   }
 
   /**
-   * 以本地歌单的独立快照替换队列，从指定曲目开始播放。
-   * @param tracks 已按歌单顺序排列的单分 P 视频，空或无效时保留原播放。
+   * 以本地歌单或云盘列表的独立快照替换队列，从指定曲目开始播放。
+   * @param tracks 已按列表顺序排列的单曲，空或无效时保留原播放。
    * @param startIndex 零起始的歌单行号，默认首曲，越界或非整数时不切歌。
    */
   async function playPlaylist(tracks: Video[], startIndex = 0): Promise<void> {
     if (!Number.isInteger(startIndex) || startIndex < 0 || startIndex >= tracks.length) return
+    if (!tracks.every(canPlaySource)) return
     const items = createPlaylistQueue(tracks)
     if (!items.length) {
       lastError.value = '歌单曲目信息有误，请重新打开歌单'
@@ -367,10 +428,10 @@ export const usePlayerStore = defineStore('player', () => {
     await playVideo(items[startIndex].video, 0, true)
   }
 
-  /** 切换期望音质；若当前已有曲目在播放则立即按新音质重新解析播放。 */
-  function setQuality(newQuality: AudioQuality) {
+  /** 切换 B 站期望音质，云盘对象没有备选音轨，保持当前播放位置。 */
+  function setQuality(newQuality: AudioQuality): void {
     quality.value = newQuality
-    if (currentVideo.value && isTauri()) {
+    if (currentVideo.value && !currentVideo.value.r2Id && isTauri()) {
       void playVideo(currentVideo.value, currentPageIndex.value, true, newQuality)
     }
   }
@@ -404,13 +465,15 @@ export const usePlayerStore = defineStore('player', () => {
     })
   }
 
-  /** 暂停本地音频，定时到期时也要阻止尚未完成的点播在稍后自动开声。 */
+  /** 暂停音频，定时到期时也要阻止尚未完成的点播在稍后自动开声。 */
   function pause(): void {
     resumeAttempt++
     pausedByControl = true
     if (isResolving.value) {
       activePlayToken++
       isResolving.value = false
+      // 等待首次开声时可能已有协议地址，取消会让授权同步失效，恢复时必须重新解析。
+      if (currentVideo.value?.r2Id) releaseAudio()
       if (isTauri()) void apiCancelResolveAudio().catch(() => {})
     }
     if (audioElement && isTauri()) audioElement.pause()
@@ -585,11 +648,10 @@ export const usePlayerStore = defineStore('player', () => {
     queue.value.push({ id: itemId, video, pageIndex })
   }
 
-  /** 清空队列、取消在飞解析任务并释放当前音频来源。 */
-  function clearQueue() {
+  /** 取消尚未完成的点播并释放当前音频来源，不改变剩余队列。 */
+  function clearCurrentTrack(): void {
     activePlayToken++
     setSleepTimer(null)
-    queue.value = []
     restored = null
     currentVideo.value = null
     currentPageIndex.value = 0
@@ -603,11 +665,21 @@ export const usePlayerStore = defineStore('player', () => {
     if (isTauri()) {
       void apiCancelResolveAudio().catch(() => {})
     }
-    if (audioElement && isTauri()) {
-      audioElement.pause()
-      audioElement.removeAttribute('src')
-      audioElement.load()
-    }
+    releaseAudio()
+  }
+
+  /** 切换或断开云盘时撤销旧来源，保留普通队列的顺序和正在播放的 B 站分 P。 */
+  function clearR2Tracks(): void {
+    if (currentVideo.value?.r2Id) clearCurrentTrack()
+    const selected = queue.value[currentIndex.value]
+    queue.value = queue.value.filter(item => !item.video.r2Id)
+    currentIndex.value = selected ? queue.value.indexOf(selected) : -1
+  }
+
+  /** 清空全部来源的队列并停止播放。 */
+  function clearQueue(): void {
+    queue.value = []
+    clearCurrentTrack()
   }
 
   return {
@@ -625,6 +697,7 @@ export const usePlayerStore = defineStore('player', () => {
     isResolving,
     lastError,
     lastCacheUpdatedAt,
+    lastPlayedCache,
     lastHistoryUpdatedAt,
     currentTime,
     duration,
@@ -654,6 +727,7 @@ export const usePlayerStore = defineStore('player', () => {
     toggleRepeat,
     seek,
     addToQueue,
+    clearR2Tracks,
     clearQueue,
   }
 })

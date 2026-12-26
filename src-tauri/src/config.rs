@@ -1,4 +1,4 @@
-//! 在旧版 JSON 配置中分别合并播放偏好与各账号的收藏夹显示设置，原子写入并保留其他字段。
+//! 在旧版 JSON 中独立合并播放、收藏夹显示和云存储自动缓存偏好，原子写入并保留其他字段。
 
 use std::{collections::HashSet, fs, io::Write, ops::RangeInclusive, path::PathBuf, sync::Mutex};
 
@@ -160,6 +160,27 @@ impl Config {
         self.update(|v| {
             hidden_fav_ids(v, mid)?;
             v["fav_hidden_ids_by_mid"][mid.to_string()] = json!(hidden_ids);
+            Ok(())
+        })
+    }
+
+    /// 读取此设备为特定云存储目录明确开启的选项，缺失或损坏必须默认关闭。
+    pub fn cloud_auto_cache(&self, destination: &str) -> bool {
+        self.read()
+            .is_ok_and(|v| v["cloud_auto_cache"][destination].as_bool() == Some(true))
+    }
+
+    /// 只保存目标目录摘要和布尔值，禁止将密钥或歌单内容作为本地偏好。
+    ///
+    /// # Errors
+    /// 配置或云存储映射损坏时拒绝覆盖，保留原文件。
+    pub fn save_cloud_auto_cache(&self, destination: &str, enabled: bool) -> Result<()> {
+        self.update(|v| {
+            anyhow::ensure!(
+                v.get("cloud_auto_cache").is_none_or(Value::is_object),
+                "云存储设置格式无效"
+            );
+            v["cloud_auto_cache"][destination] = json!(enabled);
             Ok(())
         })
     }

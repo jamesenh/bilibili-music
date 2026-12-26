@@ -1,8 +1,10 @@
-//! 创建桌面应用依赖、授权本地音频asset目录并注册全部Tauri命令。
+//! 创建桌面依赖，注册缓存目录、云存储分段和封面的受控本地协议与 Tauri 命令。
 
 pub mod api;
 pub mod cache;
 pub mod client;
+mod cloud_library;
+mod cloud_media;
 pub mod commands;
 pub mod config;
 pub mod db;
@@ -12,6 +14,7 @@ pub mod models;
 pub mod parser;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 pub mod playback_tray;
+mod r2;
 pub mod resolver;
 pub mod session;
 pub mod system_browser;
@@ -24,6 +27,13 @@ use commands::*;
 use db::LibraryDb;
 use resolver::AudioResolver;
 use tauri::Manager;
+
+/// 调试构建的集成测试可从原生构建器注入回环端口，发布版不包含该入口。
+#[cfg(debug_assertions)]
+pub struct R2Loopback(
+    /// 隔离测试进程中绑定到 127.0.0.1 的临时端口。
+    pub u16,
+);
 
 /// 初始化依赖、授权本地音频缓存目录给asset协议、启动预热并运行Tauri事件循环。
 ///
@@ -62,7 +72,7 @@ pub fn desktop(
     )
 }
 
-/// 组装桌面命令，允许测试传入同一客户端构造的回环接口和浏览器替身，避免访问真实账号。
+/// 组装桌面命令和音频、封面授权，测试可注入回环接口和浏览器替身，避免访问真实账号。
 ///
 /// # Panics
 /// 无法从曲库恢复下载队列时终止启动。
@@ -97,9 +107,47 @@ pub fn desktop_with_services(
 
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     let builder = builder.on_window_event(playback_tray::handle_window);
+    let storage = r2::R2Drive::with_config(state.config.clone());
     builder
         .manage(state)
+        .manage(storage)
+        .register_asynchronous_uri_scheme_protocol("cloudcover", |ctx, request, responder| {
+            // 图片仅按主窗口最新云存储清单中的授权标识读取，完全隔离外部图片地址。
+            if ctx.webview_label() != "main" {
+                responder.respond(
+                    tauri::http::Response::builder()
+                        .status(403)
+                        .body(Vec::new())
+                        .unwrap(),
+                );
+                return;
+            }
+            let app = ctx.app_handle().clone();
+            tauri::async_runtime::spawn(async move {
+                responder.respond(app.state::<r2::R2Drive>().serve_cover(request).await);
+            });
+        })
+        .register_asynchronous_uri_scheme_protocol(r2::PROTOCOL, |ctx, request, responder| {
+            // 云盘仅向主窗口交付当前点播的本地分段，网络与文件等待不能阻塞界面线程。
+            if ctx.webview_label() != "main" {
+                responder.respond(
+                    tauri::http::Response::builder()
+                        .status(403)
+                        .body(Vec::new())
+                        .unwrap(),
+                );
+                return;
+            }
+            let app = ctx.app_handle().clone();
+            tauri::async_runtime::spawn(async move {
+                responder.respond(app.state::<r2::R2Drive>().serve(request).await);
+            });
+        })
         .setup(move |app| {
+            #[cfg(debug_assertions)]
+            if let Some(port) = app.try_state::<R2Loopback>() {
+                let _ = app.state::<r2::R2Drive>().port.set(port.0);
+            }
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             if playback_tray::install(app.handle()).is_err() {
                 eprintln!("系统播放菜单不可用，关闭窗口将直接退出");
@@ -127,6 +175,17 @@ pub fn desktop_with_services(
             get_video_detail,
             resolve_and_cache_audio,
             cancel_resolve_audio,
+            r2_status,
+            connect_r2,
+            set_cloud_auto_cache,
+            disconnect_r2,
+            list_r2_tracks,
+            resolve_r2_audio,
+            upload_r2_cached,
+            begin_r2_upload,
+            append_r2_upload,
+            finish_r2_upload,
+            abort_r2_upload,
             cache_video_pages,
             list_downloads,
             export_logs,

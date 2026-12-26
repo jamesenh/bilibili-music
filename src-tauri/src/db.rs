@@ -759,6 +759,31 @@ impl LibraryDb {
         Ok(list)
     }
 
+    /// 按索引主键查找单条缓存，批量上传时避免逐首扫描整个曲库。
+    ///
+    /// # Errors
+    /// 数据库加锁或读取失败时返回错误，无效文件名和缺失记录返回空值。
+    pub fn cached_by_name(
+        &self,
+        file_name: &str,
+        cache_dir: &Path,
+    ) -> Result<Option<CachedTrackItem>> {
+        if !is_plain_file_name(file_name) {
+            return Ok(None);
+        }
+        let conn = self.conn.lock().map_err(|_| anyhow!("数据库锁已损坏"))?;
+        let mut stmt = conn.prepare(
+            "SELECT file_name, bvid, cid, page_index, title, page_title, author, cover_url,
+                    duration, quality_id, codec, bandwidth, size_bytes, cached_at
+             FROM cached_tracks WHERE file_name = ?1",
+        )?;
+        let mut rows = stmt.query([file_name])?;
+        match rows.next()? {
+            Some(row) => Ok(decode_cached_track_row(row, cache_dir)?),
+            None => Ok(None),
+        }
+    }
+
     /// 按纯文件名删除单条缓存索引记录。
     ///
     /// # Errors

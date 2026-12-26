@@ -1,4 +1,4 @@
-//! 暴露Tauri命令并编排接口、解析状态机与本地存储，模型和解析层不反向引用此模块。
+//! 暴露 Tauri 命令并编排接口、云盘、解析状态机与本地存储，模型和解析层不反向引用此模块。
 
 use std::sync::Arc;
 
@@ -17,6 +17,7 @@ use crate::models::{
     PlaylistSummary, ResolvedAudio, SearchResult, UserInfo, Video,
 };
 use crate::models::{DownloadTask, TaskAction};
+use crate::r2::{CloudConnection, R2Audio, R2Config, R2Drive, R2Track};
 use crate::resolver::AudioResolver;
 
 /// 由Tauri托管的共享接口、缓存、数据库与解析器依赖。
@@ -278,10 +279,125 @@ pub async fn resolve_and_cache_audio(
         .map_err(|e| e.to_string())
 }
 
-/// 主动取消当前正在进行的音频解析或下载任务。
+/// 切歌时取消前台音频任务及 R2 分段授权，后台缓存和上传独立运行。
 #[tauri::command]
-pub async fn cancel_resolve_audio(state: State<'_, AppState>) -> Result<(), String> {
+pub async fn cancel_resolve_audio(
+    state: State<'_, AppState>,
+    drive: State<'_, R2Drive>,
+) -> Result<(), String> {
+    drive.cancel().await;
     state.resolver.cancel_active().await;
+    Ok(())
+}
+
+/// 返回云存储连接摘要和本机针对该目录的选择，未连接时为空。
+#[tauri::command]
+pub async fn r2_status(drive: State<'_, R2Drive>) -> Result<Option<CloudConnection>, String> {
+    Ok(drive.status().await)
+}
+
+/// 校验目标目录和凭据，读取自动缓存授权，成功后才替换内存连接。
+#[tauri::command]
+pub async fn connect_r2(
+    drive: State<'_, R2Drive>,
+    config: R2Config,
+) -> Result<CloudConnection, String> {
+    drive.connect(config).await
+}
+
+/// 变更本机向当前云存储目录自动上传新开播歌曲的选择。
+#[tauri::command]
+pub async fn set_cloud_auto_cache(
+    drive: State<'_, R2Drive>,
+    connection_id: String,
+    enabled: bool,
+) -> Result<(), String> {
+    drive.set_auto_cache(&connection_id, enabled).await
+}
+
+/// 撤销当前云盘的凭据和本地播放授权，不删除远端对象。
+#[tauri::command]
+pub async fn disconnect_r2(drive: State<'_, R2Drive>) -> Result<(), String> {
+    drive.disconnect().await;
+    Ok(())
+}
+
+/// 读取所有分页中的有效音频，并更新可点播的对象清单。
+#[tauri::command]
+pub async fn list_r2_tracks(drive: State<'_, R2Drive>) -> Result<Vec<R2Track>, String> {
+    drive.list().await
+}
+
+/// 仅允许按清单标识打开本地分段文件，切歌取消时返回空值。
+#[tauri::command]
+pub async fn resolve_r2_audio(
+    drive: State<'_, R2Drive>,
+    id: String,
+) -> Result<Option<R2Audio>, String> {
+    drive.resolve(&id).await
+}
+
+/// 校验索引和缓存目录后上传音频、资料及封面，自动上传额外绑定播放时的连接。
+#[tauri::command]
+pub async fn upload_r2_cached(
+    state: State<'_, AppState>,
+    drive: State<'_, R2Drive>,
+    file_name: String,
+    auto_connection_id: Option<String>,
+) -> Result<bool, String> {
+    drive
+        .upload_cached(
+            state.db.clone(),
+            state.cache.get_cache_dir().to_owned(),
+            file_name,
+            auto_connection_id.as_deref(),
+        )
+        .await
+}
+
+/// 开始接收用户选择的音频，size 是文件选择器报告的完整字节数。
+#[tauri::command]
+pub async fn begin_r2_upload(
+    drive: State<'_, R2Drive>,
+    file_name: String,
+    size: u64,
+) -> Result<String, String> {
+    drive.begin_upload(file_name, size).await
+}
+
+/// 只接收本次上传的二进制分片，头部提供本地上传标识和从零开始的字节偏移。
+#[tauri::command]
+pub async fn append_r2_upload(
+    drive: State<'_, R2Drive>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<bool, String> {
+    let id = request
+        .headers()
+        .get("x-r2-upload")
+        .and_then(|v| v.to_str().ok())
+        .ok_or("缺少上传标识")?;
+    let offset = request
+        .headers()
+        .get("x-r2-offset")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse().ok())
+        .ok_or("上传位置无效")?;
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("请选择有效的音频文件".into());
+    };
+    drive.append_upload(id, offset, bytes).await
+}
+
+/// 等待远端确认，返回 false 表示已存在同名对象。
+#[tauri::command]
+pub async fn finish_r2_upload(drive: State<'_, R2Drive>, id: String) -> Result<bool, String> {
+    drive.finish_upload(&id).await
+}
+
+/// 撤销因文件读取错误而无法继续的本次上传。
+#[tauri::command]
+pub async fn abort_r2_upload(drive: State<'_, R2Drive>, id: String) -> Result<(), String> {
+    drive.abort_upload(&id).await;
     Ok(())
 }
 

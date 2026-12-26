@@ -1,5 +1,5 @@
 <script setup lang="ts">
-/** 展示播放队列与行操作，复用共享播放状态。 */
+/** 展示本地与云存储队列中的封面、作者和单曲时长，只有 B 站分 P 可加入本机歌单。 */
 import Artwork from './Artwork.vue'
 import { X, Trash2, Music2, AudioLines, ListPlus } from 'lucide-vue-next'
 import { usePlayerStore } from '@/stores/player'
@@ -17,6 +17,16 @@ const player = usePlayerStore()
 function displayedPage(item: QueueItem, index: number) {
   return player.currentIndex === index && player.currentVideo?.bvid === item.video.bvid
     ? player.currentPage : item.video.pages[item.pageIndex]
+}
+
+/** 当前云端曲目优先显示解码时长，其余读取远端保存的单曲时长，旧对象缺失时显示来源。 */
+function displayedDuration(item: QueueItem, index: number): string {
+  const seconds = displayedPage(item, index)?.duration || item.video.duration || 0
+  if (item.video.r2Id) {
+    const actual = player.currentIndex === index && player.duration ? player.duration : seconds
+    return actual ? formatDuration(actual) : '云存储'
+  }
+  return formatDuration(seconds)
 }
 
 /** 选择队列中的曲目并交给播放仓库开始播放。 */
@@ -94,7 +104,7 @@ function removeItem(e: Event, index: number) {
         <div class="flex items-center gap-2.5 min-w-0 pr-2">
           <div class="queue-cover">
             <Artwork name="tree" />
-            <img v-if="item.video.pic" :src="item.video.pic" referrerpolicy="no-referrer" alt="" loading="lazy"
+            <img v-if="item.video.pic" :key="item.video.pic" :src="item.video.pic" referrerpolicy="no-referrer" alt="" loading="lazy"
               @error="($event.target as HTMLImageElement).hidden = true" />
             <span v-if="player.currentIndex === index && player.isPlaying"><AudioLines /></span>
           </div>
@@ -110,9 +120,10 @@ function removeItem(e: Event, index: number) {
 
         <div class="flex items-center gap-2 shrink-0">
           <span class="text-[.86em] tabular-nums text-neutral-400 group-hover:hidden group-focus-within:hidden">
-            {{ formatDuration(displayedPage(item, index)?.duration || item.video.duration || 0) }}
+            {{ displayedDuration(item, index) }}
           </span>
           <button
+            v-if="!item.video.r2Id"
             class="hidden group-hover:block group-focus-within:block text-neutral-400 hover:text-white p-1"
             title="添加到歌单"
             @click.stop="emit('add-to-playlist', item.video, displayedPage(item, index)?.cid)"

@@ -1,9 +1,10 @@
 <script setup lang="ts">
-/** 组装桌面视图与弹窗，通过桥接层加载列表，通过播放仓库转发点播与缓存操作。 */
+/** 组装桌面视图与弹窗，保留跨页的云存储上传队列，所有点播均交给播放仓库。 */
 import { ref, computed, reactive, onMounted, onUnmounted, watch } from 'vue'
 import { ACCOUNT_CHECK_INTERVAL, useAccount } from '@/composables/useAccount'
 import { useFavFolders } from '@/composables/useFavFolders'
 import { usePlaylists } from '@/composables/usePlaylists'
+import { useR2Drive } from '@/composables/useR2Drive'
 import { usePlaybackControls } from '@/composables/usePlaybackControls'
 import { findVisibleFav } from '@/utils/favFolders'
 import { forgetPlaylist, home, retainVisibleFavs, travel, visit, type LocationEntry } from '@/utils/navigation'
@@ -19,6 +20,7 @@ import PageSelectModal from '@/components/PageSelectModal.vue'
 import FavFolderDialog from '@/components/FavFolderDialog.vue'
 import PlaylistDialog from '@/components/PlaylistDialog.vue'
 import PlaylistPage from '@/components/PlaylistPage.vue'
+import R2Page from '@/components/R2Page.vue'
 import AccountModal from '@/components/AccountModal.vue'
 import { usePlayerStore } from '@/stores/player'
 import { MOCK_VIDEOS } from '@/stores/mockData'
@@ -56,12 +58,14 @@ import {
 import { formatSize } from '@/utils/format'
 
 const player = usePlayerStore()
+/** 首个云存储服务是 R2，主窗口负责保留跨页任务，切换连接只清理云端曲目。 */
+const cloudStorage = useR2Drive(() => player.clearR2Tracks())
 
 /** 入口聚焦复用已有的主窗口搜索框。 */
 const titleBar = ref<InstanceType<typeof TitleBar>>()
 /** 窗口快捷键、系统菜单和媒体按键均控制当前播放器。 */
 const { trayPlatform, exit } = usePlaybackControls(player, () => titleBar.value?.openShortcuts())
-// 视图导航：discover | cache | history | fav-{id} | playlist-{id}
+/** 导航只记录云盘页面标识，桶名、目录和凭据不进入访问历史。 */
 const currentNav = ref('discover')
 const routeStack = ref(home())
 const content = ref<HTMLElement>()
@@ -69,10 +73,11 @@ const searchIntent = ref<LocationEntry['intent']>()
 let viewGeneration = 0
 let pageGeneration = 0
 
-/** 统一处理主视图切换，清理上一页加载状态并隔离旧异步结果。 */
+/** 切换主视图时清理上一页加载状态，隔离云盘、歌单和收藏夹的旧请求。 */
 function navigate(entry: LocationEntry, remember: boolean): number {
   if (remember) visit(routeStack.value, entry)
   closePages()
+  void cloudStorage.open(entry.nav === 'cloud-storage')
   playlists.show(null)
   void playlists.open(entry.nav.startsWith('playlist-') ? Number(entry.nav.slice('playlist-'.length)) : null)
   // 离开收藏夹时立即释放旧内容，避免隐藏当前项或切换列表时沿用上一次的分页数据。
@@ -360,12 +365,14 @@ watch(() => favorites.visible, folders => {
   if (currentNav.value.startsWith('fav-') && !currentFav.value) restorePage(target)
 })
 
-/** 只为当前账号可见的收藏夹请求内容，避免历史记录重新打开已隐藏或其他账号的条目。 */
+/** 云盘与本地页共用缓存索引，收藏夹只允许访问当前账号可见的条目。 */
 async function handleNavChange(nav: string, remember = true): Promise<void> {
   if (nav.startsWith('fav-') && !findVisibleFav(favorites.visible, nav)) return
   const generation = navigate({ nav, query: '' }, remember)
   if (nav === 'cache') {
     await Promise.all([refreshCacheList(), refreshDownloads()])
+  } else if (nav === 'cloud-storage') {
+    await refreshCacheList()
   } else if (nav === 'history' || nav === 'discover') {
     await refreshHistoryList()
   } else if (currentFav.value) {
@@ -524,6 +531,8 @@ async function refreshDownloads() {
 
 onUnmounted(() => {
   closePages()
+  void cloudStorage.open(false)
+  cloudStorage.stop()
   void playlists.open(null)
   window.clearInterval(accountTimer)
   account.invalidateCheck()
@@ -592,6 +601,16 @@ async function changeAccount(action: 'saving' | 'logout', cookie?: string): Prom
   }
 }
 
+// 成功开播才触发自动上传。缓存命中不产生新下载，不能只监听缓存列表更新。
+watch(() => player.lastPlayedCache, item => {
+  if (item) void cloudStorage.enqueuePlayed(item)
+}, { flush: 'sync' })
+
+// 后台传输失败不打断点播，在主界面提示用户前往云存储重试。
+watch(() => cloudStorage.paused, paused => {
+  if (paused && currentNav.value !== 'cloud-storage') showNotice('上传已暂停，请在「云存储」中重试', 'error')
+})
+
 // 播放下载产生新缓存文件时自动刷新侧栏缓存大小
 watch(
   () => player.lastCacheUpdatedAt,
@@ -642,6 +661,7 @@ onMounted(async () => {
   void playlists.refresh()
   // 桌面启动时先并行加载路径和登录状态，离线不阻塞本地列表和播放器初始化。
   if (isTauri()) {
+    void cloudStorage.restore()
     void account.loadPath()
     void account.check()
     accountTimer = window.setInterval(account.recheck, ACCOUNT_CHECK_INTERVAL)
@@ -785,6 +805,9 @@ onMounted(async () => {
           @play="player.playPlaylist(playlistVideos, $event)" @edit="playlists.edit" @add="handleAdd"
           @manage="(kind, list) => playlists.show({ kind, list })"
           @retry="handleNavChange(currentNav, false)" @search="titleBar?.openSearch()" />
+
+        <!-- 云存储入口直接展示当前服务，离开页面后不保留密码框内容。 -->
+        <R2Page v-else-if="currentNav === 'cloud-storage'" :drive="cloudStorage" :cached="cachedTracks" />
 
         <!-- 本地缓存页 -->
         <div v-else-if="currentNav === 'cache'" class="library-page">

@@ -1,8 +1,9 @@
-/** 集中封装 Tauri 命令调用边界；浏览器预览环境回退到演示数据。 */
-import { invoke } from '@tauri-apps/api/core'
+/** 集中封装 Tauri 命令调用，浏览器可预览本机曲库，禁用真实云盘操作。 */
+import { convertFileSrc, invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import type {
   AccountCheck,
+  R2Audio, R2Config, R2Status, R2Track,
   DownloadTask, TaskAction, Preferences,
   TrayAction, TrayPlatform, TrayPlayback,
   Video,
@@ -21,6 +22,85 @@ import { createPreviewPlaylist, MOCK_VIDEOS, previewPlaylists } from '@/stores/m
 /** 判断当前是否运行在 Tauri 桌面容器内。 */
 export function isTauri(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+}
+
+/** 仅查询桌面端已验证的连接摘要，浏览器或未连接时返回空值。 */
+export async function apiR2Status(): Promise<R2Status | null> {
+  return isTauri() ? invoke<R2Status | null>('r2_status') : null
+}
+
+/** 在提交凭据或读取用户选中的文件前确认桌面容器可用。 */
+function requireR2Desktop(): void {
+  if (!isTauri()) throw new Error('请在桌面客户端使用 R2 云盘')
+}
+
+/** 验证新配置后替换内存连接，不保存密钥，也不向浏览器预览提供模拟连接。 */
+export async function apiConnectR2(config: R2Config): Promise<R2Status> {
+  requireR2Desktop()
+  return invoke<R2Status>('connect_r2', { config })
+}
+
+/** 断开连接并撤回点播授权。 */
+export async function apiDisconnectR2(): Promise<void> {
+  requireR2Desktop()
+  await invoke('disconnect_r2')
+}
+
+/** 读取当前目录下可播放的全部音频，包括子目录。 */
+export async function apiListR2Tracks(): Promise<R2Track[]> {
+  requireR2Desktop()
+  return invoke<R2Track[]>('list_r2_tracks')
+}
+
+/** 仅用清单中的标识申请本地文件，切歌取消时返回空值。 */
+export async function apiResolveR2Audio(id: string): Promise<R2Audio | null> {
+  requireR2Desktop()
+  return invoke<R2Audio | null>('resolve_r2_audio', { id })
+}
+
+/** 为当前连接保存本机的自动缓存选择，过期标识不能改动新连接的设置。 */
+export async function apiSetCloudAutoCache(connectionId: string, enabled: boolean): Promise<void> {
+  requireR2Desktop()
+  return invoke('set_cloud_auto_cache', { connectionId, enabled })
+}
+
+/** 云端封面只允许访问本地受控协议，缺少图片或在浏览器预览时留空。 */
+export function apiCloudCoverUrl(coverId?: string): string {
+  return isTauri() && coverId && /^[a-f0-9]{64}$/.test(coverId) ? convertFileSrc(coverId, 'cloudcover') : ''
+}
+
+/**
+ * 根据缓存索引中的纯文件名上传，返回 false 表示已有同名对象。
+ * @param autoConnectionId 自动缓存需绑定开播时的连接，手动操作省略。
+ */
+export async function apiUploadR2Cached(fileName: string, autoConnectionId?: string): Promise<boolean> {
+  requireR2Desktop()
+  return invoke<boolean>('upload_r2_cached', autoConnectionId === undefined ? { fileName } : { fileName, autoConnectionId })
+}
+
+/**
+ * 分片读取系统文件选择器交付的音频，避免在 IPC 中传递文件路径或整首音频的 JSON 数组。
+ * @param file 用户选中的单个文件。只有上一片被接收后才继续读取，失败时撤销本次传输。
+ * @returns 已写入时为 true，云盘已有同名对象时为 false。
+ */
+export async function apiUploadR2File(file: File): Promise<boolean> {
+  requireR2Desktop()
+  const id = await invoke<string>('begin_r2_upload', { fileName: file.name, size: file.size })
+  const chunkSize = 1024 * 1024
+  try {
+    for (let offset = 0; offset < file.size; offset += chunkSize) {
+      const bytes = await file.slice(offset, offset + chunkSize).arrayBuffer()
+      const more = await invoke<boolean>('append_r2_upload', bytes, {
+        headers: { 'x-r2-upload': id, 'x-r2-offset': String(offset) },
+      })
+      // 远端可以在请求体发送完之前拒绝重复对象，直接读取最终结果。
+      if (!more) break
+    }
+    return await invoke<boolean>('finish_r2_upload', { id })
+  } catch (error) {
+    await invoke('abort_r2_upload', { id }).catch(() => {})
+    throw typeof error === 'string' ? error : new Error('无法读取所选音频，请重新选择后重试')
+  }
 }
 
 /** 导出固定范围的日志到系统下载目录，返回绝对路径。 */

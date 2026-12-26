@@ -1,9 +1,9 @@
 <script setup lang="ts">
-/** 固定侧栏展示本机歌单与已勾选的只读收藏夹，全部隐藏时仍保留编辑入口。 */
+/** 固定侧栏提供独立的本机曲库和云盘入口，收藏夹按用户勾选结果展示。 */
 import { ref } from 'vue'
 import {
   Compass, Download, Clock, RefreshCw, FolderClosed, Lock, ChevronRight, LogIn, FolderOpen,
-  FileDown, Plus, ListMusic, Pencil, EyeOff,
+  FileDown, Plus, ListMusic, Pencil, EyeOff, Cloud,
 } from 'lucide-vue-next'
 import type { FavFolder, PlaylistSummary } from '@/types/music'
 import Artwork from './Artwork.vue'
@@ -40,11 +40,12 @@ const emit = defineEmits<{
   'refresh-playlists': []
 }>()
 const logsOpen = ref(false)
-/** 与原桌面导航标识保持一致，搜索结果属于发现页。 */
+/** 云存储入口独立于服务商、B 站账号和收藏夹，未登录也可进入。 */
 const links = [
   { id: 'discover', label: '音乐发现', icon: Compass },
   { id: 'history', label: '最近播放', icon: Clock },
   { id: 'cache', label: '本地缓存', icon: Download },
+  { id: 'cloud-storage', label: '云存储', icon: Cloud },
 ]
 /** 收藏夹接口未提供封面，依次使用本地插画。 */
 const covers = ['clouds', 'moon', 'show', 'hills']

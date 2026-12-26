@@ -1,10 +1,11 @@
-/** 使用真实Pinia仓库和可控的音频结束事件验证连续操作，不访问网络。 */
+/** 使用真实 Pinia 仓库验证缓存开播通知、云端歌曲信息和连续播放，不访问网络。 */
 import assert from 'node:assert/strict'
 import { registerHooks } from 'node:module'
 import { it } from 'node:test'
 import { setImmediate as tick } from 'node:timers/promises'
 import { createPinia } from 'pinia'
 import { withPlaylistQualities } from '../src/utils/playlists.ts'
+import { r2Video } from '../src/utils/r2.ts'
 import type { PlayHistoryItem, Video } from '../src/types/music.ts'
 
 /** 将应用别名指向源码，保留实际的桥接参数转换。 */
@@ -34,10 +35,14 @@ function playlistTrack(page: number): Video {
   }
 }
 
-/** 只模拟音频事件，切歌、队列和播放状态都由真实仓库维护。 */
+/** 模拟音频元数据与播放事件，切歌、队列和播放状态都由真实仓库维护。 */
 class AudioStub extends EventTarget {
   paused = true
   src = ''
+  /** 解码前时长未知，单位为秒。 */
+  duration = Number.NaN
+  /** 由播放仓库同步的播放位置，单位为秒。 */
+  currentTime = 0
   /** 保存当前实例供测试触发自然结束。 */
   constructor() { super(); audio = this }
   /** 模拟暂停事件，使测试覆盖真实播放仓库的状态回写。 */
@@ -56,8 +61,9 @@ class AudioStub extends EventTarget {
   load() {}
 }
 Object.assign(globalThis, { Audio: AudioStub, window: { __TAURI_INTERNALS__: {
-  convertFileSrc: (path: string) => path,
-  /** 返回离线详情并捕获真实传给命令的音质和历史记录。 */
+  /** 让云盘协议可在断言中辨别，默认资源沿用本地路径。 */
+  convertFileSrc: (path: string, protocol: string) => protocol === 'asset' ? path : protocol + '://' + path,
+  /** 返回离线详情与云盘资源，捕获实际传给命令的音质和历史记录。 */
   async invoke(cmd: string, args: any) {
     if (cmd === 'load_preferences') return {
       volume: 42, muted: true, playMode: 'sequence', quality: 30216,
@@ -66,12 +72,238 @@ Object.assign(globalThis, { Audio: AudioStub, window: { __TAURI_INTERNALS__: {
     if (cmd === 'save_preferences') saved = args.preferences
     if (cmd === 'record_play_history') recorded = args.item
     if (cmd === 'get_video_detail') return video
+    if (cmd === 'resolve_r2_audio') return { localPath: args.id, protocol: 'r2' }
     if (cmd === 'resolve_and_cache_audio') {
       requested = args.qualityId
       return { localPath: 'fixture', qualityId: requested, fromCache: true }
     }
   },
 } } })
+
+/** 使用与云盘页一致的单曲适配逻辑，两个同名文件必须能在队列中独立定位。 */
+function cloudTrack(id: string): Video {
+  return r2Video({ id, title: '同名曲目', key: id + '/同名曲目.m4a', sizeBytes: 1234 })
+}
+
+it('缓存命中和首次下载都在开播后发布纯文件名及分 P 曲名，重播同一文件仍发布新快照', async t => {
+  const ipc = window.__TAURI_INTERNALS__
+  const original = ipc.invoke
+  t.mock.method(ipc, 'invoke', async (command: string, args: any) => {
+    if (command !== 'resolve_and_cache_audio') return original(command, args)
+    const hit = args.video.pages[args.pageIndex].cid === 102
+    return {
+      localPath: hit ? 'C:\\离线目录\\第二首.m4a' : '/tmp/缓存/第三首.m4a',
+      qualityId: 30280, fromCache: hit,
+    }
+  })
+  const s = usePlayerStore(createPinia())
+  const starting = s.playVideo(video, 1)
+  assert.equal(s.lastPlayedCache, null)
+  await starting
+  const first = s.lastPlayedCache
+  assert.deepEqual(first, { fileName: '第二首.m4a', title: 'P2' })
+  assert.equal(s.lastCacheUpdatedAt, 0)
+  s.pause()
+  s.play()
+  await tick()
+  assert.equal(s.lastPlayedCache, first)
+  await s.playVideo(video, 1)
+  assert.notEqual(s.lastPlayedCache, first)
+  assert.deepEqual(s.lastPlayedCache, first)
+  await s.playVideo(video, 2)
+  assert.deepEqual(s.lastPlayedCache, { fileName: '第三首.m4a', title: 'P3' })
+  assert.ok(s.lastCacheUpdatedAt > 0)
+})
+
+it('播放失败、取消或开声回执迟到时不发布自动上传通知，云端回放不回传文件', async () => {
+  const s = usePlayerStore(createPinia())
+  const play = audio.play
+  audio.play = async () => { throw new Error('解码失败') }
+  await s.playVideo(video, 0)
+  assert.equal(s.lastPlayedCache, null)
+  let finish!: () => void
+  audio.play = () => new Promise<void>(resolve => { finish = resolve })
+  const cancelled = s.playVideo(video, 1)
+  await tick()
+  assert.equal(s.lastPlayedCache, null)
+  s.pause()
+  finish()
+  await cancelled
+  assert.equal(s.lastPlayedCache, null)
+  const delayed = s.playVideo(video, 2)
+  await tick()
+  audio.play = play
+  await s.playVideo(cloudTrack('a'))
+  finish()
+  await delayed
+  assert.equal(s.isPlaying, true)
+  assert.equal(s.lastPlayedCache, null)
+})
+
+it('从另一台设备读取的歌曲快照可独立展示封面、作者和时长，解码后以实际时长为准', async () => {
+  const s = usePlayerStore(createPinia())
+  const foreign = r2Video({
+    id: 'remote', key: 'archive/audio.m4a', sizeBytes: 1234,
+    title: '远端曲名', artist: '测试作者', duration: 272, coverId: 'picture',
+  }, 'cloudcover://picture')
+  await s.playPlaylist([foreign, cloudTrack('next')])
+  assert.equal(s.displayTitle, '远端曲名')
+  assert.equal(s.displayArtist, '测试作者')
+  assert.equal(s.displayCover, 'cloudcover://picture')
+  assert.equal(s.duration, 272)
+  audio.duration = 271.2
+  audio.dispatchEvent(new Event('loadedmetadata'))
+  assert.equal(s.duration, 271.2)
+  s.nextTrack()
+  await tick()
+  assert.equal(s.queue[0].video.pic, 'cloudcover://picture')
+  assert.equal(s.queue[0].video.pages[0].duration, 272)
+  assert.equal(s.displayCover, '')
+  assert.equal(s.lastPlayedCache, null)
+})
+
+it('R2 同名曲目按对象标识连播，实际时长可定位，不调用 B 站解析或历史命令', async t => {
+  const calls = t.mock.method(window.__TAURI_INTERNALS__, 'invoke')
+  const s = usePlayerStore(createPinia())
+  s.playMode = 'sequence'
+  await s.playPlaylist([cloudTrack('a'), cloudTrack('b')])
+  assert.equal(audio.src, 'r2://a')
+  assert.equal(s.duration, 0)
+  audio.duration = 83.5
+  audio.dispatchEvent(new Event('loadedmetadata'))
+  s.seek(38)
+  s.setQuality(30232)
+  await tick()
+  assert.equal(s.duration, 83.5)
+  assert.equal(audio.currentTime, 38)
+  assert.equal(s.actualQualityId, null)
+  audio.dispatchEvent(new Event('ended'))
+  await tick()
+  assert.equal(audio.src, 'r2://b')
+  assert.equal(s.currentIndex, 1)
+  assert.equal(s.duration, 0)
+  assert.equal(s.isPlaying, true)
+  assert.equal(s.lastHistoryUpdatedAt, 0)
+  assert.equal(s.lastCacheUpdatedAt, 0)
+  assert.deepEqual(calls.mock.calls.map(call => call.arguments), [
+    ['cancel_resolve_audio', {}, undefined], ['resolve_r2_audio', { id: 'a' }, undefined],
+    ['cancel_resolve_audio', {}, undefined], ['resolve_r2_audio', { id: 'b' }, undefined],
+  ])
+})
+
+it('R2 快照不完整时拒绝请求详情，保留正在播放的普通分 P 和队列', async t => {
+  const s = usePlayerStore(createPinia())
+  await s.playVideo(video, 2)
+  const calls = t.mock.method(window.__TAURI_INTERNALS__, 'invoke')
+  await s.playVideo({ ...cloudTrack('a'), pages: [] })
+  await s.playPlaylist([cloudTrack('b'), { ...cloudTrack('a'), r2Id: undefined }])
+  assert.equal(calls.mock.callCount(), 0)
+  assert.equal(s.currentPage?.cid, 103)
+  assert.equal(s.isPlaying, true)
+  assert.deepEqual(s.queue.map(item => item.id), ['BVtest_103'])
+})
+
+it('R2 解码失败后可重新点播，断开云盘时移除失效来源并丢弃迟到点播结果', async t => {
+  const s = usePlayerStore(createPinia())
+  await s.playVideo(cloudTrack('a'))
+  audio.dispatchEvent(new Event('error'))
+  assert.equal(s.isPlaying, false)
+  assert.equal(audio.src, '')
+  assert.match(s.lastError, /R2/)
+  s.togglePlay()
+  await tick()
+  assert.equal(s.lastError, '')
+  assert.equal(audio.src, 'r2://a')
+  assert.equal(s.isPlaying, true)
+  s.addToQueue(playlistTrack(2))
+  const ipc = window.__TAURI_INTERNALS__
+  const original = ipc.invoke
+  let finish!: () => void
+  const pending = new Promise<void>(resolve => { finish = resolve })
+  t.mock.method(ipc, 'invoke', async (command: string, args: unknown) => {
+    if (command === 'resolve_r2_audio') await pending
+    return original(command, args)
+  })
+  const starting = s.playVideo(cloudTrack('b'))
+  await tick()
+  assert.equal(s.isResolving, true)
+  s.clearR2Tracks()
+  finish()
+  await starting
+  assert.equal(s.isResolving, false)
+  assert.equal(s.isPlaying, false)
+  assert.equal(audio.src, '')
+  assert.equal(s.currentVideo, null)
+  assert.deepEqual(s.queue.map(item => item.id), ['BVtest_102'])
+  s.play()
+  await tick()
+  assert.equal(s.currentPage?.cid, 102)
+})
+
+it('R2 首次开声前暂停会撤销旧地址，恢复时重新请求且忽略迟到的播放失败', async t => {
+  const calls = t.mock.method(window.__TAURI_INTERNALS__, 'invoke')
+  const s = usePlayerStore(createPinia())
+  const start = audio.play
+  let rejectFirst!: (error: Error) => void
+  audio.play = () => new Promise<void>((_, reject) => { rejectFirst = reject })
+  const first = s.playVideo(cloudTrack('a'))
+  await tick()
+  assert.equal(s.isResolving, true)
+  assert.equal(audio.src, 'r2://a')
+  s.pause()
+  assert.equal(audio.src, '')
+  audio.play = start
+  s.play()
+  await tick()
+  rejectFirst(new Error('旧资源已取消'))
+  await first
+  assert.equal(calls.mock.calls.filter(call => call.arguments[0] === 'resolve_r2_audio').length, 2)
+  assert.equal(s.lastError, '')
+  assert.equal(audio.src, 'r2://a')
+  assert.equal(s.isPlaying, true)
+})
+
+it('断开 R2 只移除云盘项，普通曲目的位置、分 P、播放状态与队列顺序不变', async () => {
+  const s = usePlayerStore(createPinia())
+  await s.playPlaylist([cloudTrack('a'), playlistTrack(3), cloudTrack('b'), playlistTrack(2)], 3)
+  s.seek(43)
+  s.clearR2Tracks()
+  assert.equal(s.currentIndex, 1)
+  assert.equal(s.currentPage?.cid, 102)
+  assert.equal(audio.currentTime, 43)
+  assert.equal(s.isPlaying, true)
+  assert.deepEqual(s.queue.map(item => item.id), ['BVtest_103', 'BVtest_102'])
+  await s.playVideo(cloudTrack('a'))
+  const switching = s.playVideo({ ...video, pages: [] })
+  s.clearR2Tracks()
+  await switching
+  assert.equal(s.currentPage?.cid, 101)
+  assert.equal(s.isPlaying, true)
+})
+
+it('R2 仅在首次获取真实时长后按同一云盘对象续播，重播从头开始', async t => {
+  const ipc = window.__TAURI_INTERNALS__
+  const original = ipc.invoke
+  t.mock.method(ipc, 'invoke', async (command: string, args: unknown) => {
+    const result = await original(command, args)
+    return command === 'load_preferences' ? { ...result, lastBvid: 'R2a', lastCid: 1 } : result
+  })
+  const s = usePlayerStore(createPinia())
+  await s.initPreferences()
+  const start = audio.play.bind(audio)
+  audio.play = async () => {
+    audio.duration = 190
+    audio.dispatchEvent(new Event('loadedmetadata'))
+    return start()
+  }
+  await s.playVideo(cloudTrack('a'))
+  assert.equal(s.currentTime, 17)
+  assert.equal(audio.currentTime, 17)
+  await s.playVideo(cloudTrack('a'))
+  assert.equal(audio.currentTime, 0)
+  await s.flushPreferences()
+  assert.equal(saved.lastBvid, 'R2a')
+})
 
 it('顺序播放三首后进入下一队列项并在队尾停止', async () => {
   const s = usePlayerStore(createPinia())
