@@ -28,7 +28,8 @@ jobs:
             bundle: nsis
             extension: exe
           - platform: macOS-arm64
-            runner: macos-latest
+            # 固定 Apple Silicon 镜像，避免 latest 迁移时更换 SDK 和运行器队列。
+            runner: macos-15
             target: aarch64-apple-darwin
             bundle: dmg
             extension: dmg
