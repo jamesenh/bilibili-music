@@ -1,0 +1,93 @@
+/* 统一桌面窗口的深色基底、焦点和按宽度缩放的布局尺寸。 */
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme:dark;
+  --accent:#b99afa;
+  --gutter:clamp(18px,1.53vw,32px);
+  --icon:clamp(19px,1.65vw,31px);
+  --label:clamp(15px,1.33vw,25px);
+  --bar:clamp(88px,8.08vw,156px);
+  --top:clamp(58px,5vw,98px);
+  font-family:'Microsoft YaHei UI','Microsoft YaHei','Segoe UI','PingFang SC',sans-serif;
+  background:#0d0d13;
+  color:#f5f4fb;
+}
+body { margin:0; overflow:hidden; }
+.music-shell { height:100vh; width:100vw; overflow:hidden; user-select:none; display:grid;
+  grid-template-areas:"rail top" "rail content" "player player";
+  grid-template-columns:clamp(170px,16.25vw,316px) minmax(0,1fr);
+  grid-template-rows:var(--top) minmax(0,1fr) var(--bar);
+  font-size:clamp(13px,1.11vw,20px);
+  background:#0c0c12;
+}
+button { cursor:pointer; }
+button:disabled { opacity:.45; cursor:default; }
+button:focus-visible, input[type=range]:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+svg.lucide { stroke-width:1.8; }
+.icon-btn { display:grid; place-items:center; border-radius:7px; color:inherit; width:clamp(29px,2.35vw,46px); height:clamp(29px,2.35vw,46px); }
+.icon-btn:not(:disabled):hover { color:var(--accent); background:#ffffff0a; }
+.icon-btn > svg { width:var(--icon); height:var(--icon); }
+.workspace { grid-area:content; min-height:0; overflow:auto; padding:0 var(--gutter) 0; }
+.library-page { display:flex; flex-direction:column; gap:1em; padding:1.8vw 0; }
+.library-page > div:first-child { display:flex; align-items:center; justify-content:space-between; gap:.8em; padding-bottom:1.15em; border-bottom:1px solid #363541; }
+.library-page h1 { color:white; font-size:clamp(21px,1.8vw,34px); font-weight:700; min-width:0; }
+.library-page h1 svg, .library-page > div:first-child svg:not(button svg) { display:inline-block; color:var(--accent); width:clamp(22px,1.7vw,32px); height:clamp(22px,1.7vw,32px); vertical-align:-.12em; margin-right:.4em; }
+.library-page > div:first-child > span, .library-page > div:first-child button { flex:none; font-size:.92em; color:#b5b2c7; }
+.library-page > div:first-child > div { min-width:0; }
+.library-page > div:first-child > div > svg { flex:none; }
+.library-page > div:first-child > div > span { font-size:.92em; margin-top:.3em; }
+.library-page > div:first-child > button:first-of-type { margin-left:auto; }
+.library-page > div:first-child > button { padding:.48em .75em; border-radius:8px; }
+.library-page > div:first-child > button:hover { background:#242330; }
+.library-page > div:first-child button:hover { color:var(--accent); }
+.library-page .intent { color:#bfb9d6; font-size:.93em; }
+.library-page .py-16 { color:#a6a2bc; font-size:1em; }
+.queue-shade { position:fixed; z-index:36; inset:0 0 var(--bar); background:#05050b55; cursor:default; }
+.queue-drawer { position:fixed; z-index:37; right:0; top:0; bottom:var(--bar); width:clamp(314px,26vw,450px); box-shadow:-15px 0 60px #0005; }
+.queue-drawer .text-xs { font-size:.96em; }
+.queue-drawer .truncate { max-width:100%; }
+.notice { position:fixed; z-index:60; left:50%; transform:translateX(-50%); bottom:calc(var(--bar) + 14px); background:#262633; border-width:1px; padding:.66em 1em; border-radius:10px; box-shadow:0 10px 28px #0006; font-size:.95em; max-width:85vw; }
+[role=dialog] > div { max-height:90vh; overflow-y:auto; }
+[role=dialog] .text-xs { font-size:clamp(13px,1vw,18px); }
+[role=dialog] code { user-select:text; }
+@media (prefers-reduced-motion:reduce) {
+  *,*::before,*::after { animation:none!important; transition:none!important; }
+}
+
+/* 隐藏默认滚动条，定制现代极细滚动条 */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.12);
+  border-radius: 9999px;
+  transition: background 0.2s ease;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.25);
+}
+
+/* 文本单行/多行溢出截断 */
+.line-clamp-1 {
+  display: -webkit-box;
+  -webkit-line-clamp: 1;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.line-clamp-2 {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
