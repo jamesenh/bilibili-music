@@ -1,0 +1,61 @@
+name: 桌面安装包
+
+# 发布版本标签时自动打包，也可以在 Actions 页面手动选择分支。
+on:
+  push:
+    branches: [master]
+    tags: ['v*']
+    paths-ignore: ['**/*.md']
+  workflow_dispatch:
+
+# 仅生成本次运行的构建产物，不发布 Release 或写入仓库。
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      # 单个平台失败时保留另一平台的构建结果。
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Windows-x64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundle: nsis
+            extension: exe
+          - platform: macOS-arm64
+            runner: macos-latest
+            target: aarch64-apple-darwin
+            bundle: dmg
+            extension: dmg
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: 准备 pnpm 和 Rust 工具链
+        run: |
+          npm install --global pnpm@11.8.0
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add ${{ matrix.target }}
+      - name: 按锁文件安装前端依赖
+        run: pnpm install --frozen-lockfile
+      - name: 运行前端回归测试
+        run: node --test tests/*.test.ts
+      # Tauri 的 beforeBuildCommand 会执行 pnpm build，构建环境不注入证书或公证凭据。
+      - name: 构建桌面安装包
+        run: pnpm tauri build --ci --target ${{ matrix.target }} --bundles ${{ matrix.bundle }} -- --locked
+      - name: 上传安装包
+        uses: actions/upload-artifact@v6
+        with:
+          name: BiliMusic-${{ matrix.platform }}
+          path: src-tauri/target/${{ matrix.target }}/release/bundle/${{ matrix.bundle }}/*.${{ matrix.extension }}
+          if-no-files-found: error
+          retention-days: 30

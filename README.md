@@ -74,6 +74,12 @@ R2 访问使用独立的 [S3 兼容接口](https://developers.cloudflare.com/r2/
 
 手动选择的音频会通过临时文件读取内嵌标签，上传结束后释放。B 站封面只在上传时从受信图片节点读取，播放时直接从云存储取图。旧版或其他工具上传的裸音频仍可按文件名播放。若要补齐缺少的配套资料，请重新上传同名原文件或原缓存。客户端会先分段比对音频，内容一致才会补传，内容不同则跳过。没有原始资料的文件无法凭空恢复作者或封面。
 
+## GitHub Actions 自动打包
+
+[桌面安装包](.github/workflows/desktop.yml) 在推送到 `master`（仅改 Markdown 除外）或推送 `v*` 标签时运行，也可在 GitHub 的 Actions 页面选中「桌面安装包」手动运行。打开对应运行记录，在 Artifacts 下载并解压 `BiliMusic-Windows-x64`（NSIS 安装程序）或 `BiliMusic-macOS-arm64`（M 系列 Mac 的 DMG）。产物保留 30 天，不自动发布 Release。
+
+当前流程不使用开发者证书或 Apple 公证服务，系统可能显示安全提示。macOS 仅构建 Apple Silicon 版本。
+
 ## Windows 构建
 
 ```sh
