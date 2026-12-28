@@ -112,7 +112,7 @@ R2 访问使用独立的 [S3 兼容接口](https://developers.cloudflare.com/r2/
 
 ## GitHub Actions 自动打包
 
-[桌面安装包](.github/workflows/desktop.yml) 在推送到 `master`（仅改 Markdown 除外）或推送 `v*` 标签时运行，也可在 GitHub 的 Actions 页面选中「桌面安装包」手动运行。打开对应运行记录，在 Artifacts 下载并解压 `BiliMusic-Windows-x64`（NSIS 安装程序）或 `BiliMusic-macOS-arm64`（M 系列 Mac 的 DMG）。产物保留 30 天，不自动发布 Release。
+[桌面安装包](.github/workflows/desktop.yml) 在推送到 `master`（仅改 Markdown 除外）或推送 `v*` 标签时运行，也可在 GitHub 的 Actions 页面选中「桌面安装包」手动运行。打开对应运行记录，在 Artifacts 下载并解压 `BiliMusic-Windows-x64`（NSIS 安装程序）或 `BiliMusic-macOS-arm64`（M 系列 Mac 的 DMG）。产物保留 30 天。Windows 和 macOS 独立发布，某个平台构建失败或取消时，另一个平台仍可更新自己的同名附件。master 最新提交更新与 Tauri 版本对应的已有 Release，推送匹配的版本标签时可自动创建 Release。其他分支手动构建只保留 Artifacts。
 
 当前流程不使用开发者证书或 Apple 公证服务，系统可能显示安全提示。macOS 仅构建 Apple Silicon 版本。
 

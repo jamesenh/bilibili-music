@@ -8,9 +8,9 @@ on:
     paths-ignore: ['**/*.md']
   workflow_dispatch:
 
-# 仅生成本次运行的构建产物，不发布 Release 或写入仓库。
+# 发布附件需要写权限，checkout 不保留凭据。
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   package:
@@ -61,3 +61,33 @@ jobs:
           path: src-tauri/target/${{ matrix.target }}/release/bundle/${{ matrix.bundle }}/*.${{ matrix.extension }}
           if-no-files-found: error
           retention-days: 30
+      # 各平台在自己的任务内发布，只替换同名附件，无需等待另一平台。
+      - name: 更新当前平台的 Release 安装包
+        if: github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="v$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          shopt -s nullglob
+          files=(src-tauri/target/${{ matrix.target }}/release/bundle/${{ matrix.bundle }}/*.${{ matrix.extension }})
+          [[ ${#files[@]} == 1 && -s "${files[0]}" ]] || { echo "需要一个非空安装包"; exit 1; }
+
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" == "$tag" ]] || { echo "标签与安装包版本不符"; exit 1; }
+            # 两个平台可能同时首次发布，创建冲突后重新确认 Release 已存在。
+            gh release view "$tag" >/dev/null ||
+              gh release create "$tag" --verify-tag --title "BiliMusic $tag" --generate-notes ||
+              gh release view "$tag" >/dev/null
+          else
+            # 旧任务重跑或较晚完成时，避免覆盖主分支的新包。
+            head=$(gh api "repos/$GITHUB_REPOSITORY/commits/master" --jq .sha)
+            if [[ "$head" != "$GITHUB_SHA" ]]; then
+              echo "主分支已更新，跳过旧构建"
+              exit 0
+            fi
+            # 主分支只更新已发布的版本，避免提前创建新版本标签。
+            gh release view "$tag" >/dev/null
+          fi
+          gh release upload "$tag" "${files[0]}" --clobber
