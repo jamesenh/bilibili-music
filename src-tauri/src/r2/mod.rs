@@ -9,6 +9,7 @@ mod sign;
 #[cfg(test)]
 mod tests;
 mod upload;
+mod vault;
 
 use std::{future::Future, sync::Arc};
 
@@ -116,13 +117,19 @@ impl State {
     }
 }
 
-/// 桌面云存储连接仅驻留内存，只把特定目的地的自动缓存开关写入本机偏好。
+/// 桌面云存储只保存最近验证成功的连接参数。播放授权和连接标识每次重新生成。
 #[derive(Default)]
 pub struct R2Drive {
     /// 网络等待均在此锁之外进行，断开操作不受在途请求阻塞。
     state: Mutex<State>,
     /// 与播放器共用原子合并配置。独立回环测试可选择不提供设置文件。
     config: Option<Arc<Config>>,
+    /// 正式桌面端的凭据库，独立测试和预览默认不接触系统条目。
+    vault: Option<Arc<dyn vault::Vault>>,
+    /// 串行化系统读写与连接提交，网络请求期间释放，不阻塞播放授权查询。
+    commit: Mutex<()>,
+    /// 启动与打开页面可能同时查询状态，同一次恢复只加载一份清单。
+    restoring: Mutex<()>,
     /// 仅调试构建的原生测试入口能注入回环端口，桌面命令没有地址参数。
     #[cfg(any(test, debug_assertions))]
     pub(super) port: std::sync::OnceLock<u16>,
@@ -135,6 +142,12 @@ impl R2Drive {
             config: Some(config),
             ..Self::default()
         }
+    }
+
+    /// 仅由正式应用入口启用，注入回环服务的测试不能意外读取或替换真实凭据。
+    pub(crate) fn with_system_vault(mut self) -> Self {
+        self.vault = vault::system();
+        self
     }
 
     /// 获取当前操作绑定的连接，禁止自动回退到其他桶或 B 站。
@@ -175,13 +188,48 @@ impl R2Drive {
         Ok(())
     }
 
-    /// 使用完整列举权限验证新连接，失败时保留先前可用的配置与点播授权。
-    pub async fn connect(&self, mut config: R2Config) -> Result<CloudConnection, String> {
+    /// 启动时恢复上一次成功连接。未配置返回空值，系统拒绝或网络失败保留原凭据，可刷新重试。
+    pub async fn restore(&self) -> Result<Option<CloudConnection>, String> {
+        let _restoring = self.restoring.lock().await;
+        let guard = self.commit.lock().await;
+        if let Some(current) = self.status().await {
+            return Ok(Some(current));
+        }
+        let Some(vault) = self.vault.clone() else {
+            return Ok(None);
+        };
+        let generation = self.state.lock().await.generation;
+        let saved = tokio::task::spawn_blocking(move || {
+            vault.read()?.map(|data| vault::decode(&data)).transpose()
+        })
+        .await
+        .map_err(|_| "读取 R2 连接中断")?
+        .map_err(|_| "无法读取已保存的 R2 连接，请检查系统凭据库权限或重新连接")?;
+        drop(guard);
+        let Some(config) = saved else {
+            return Ok(None);
+        };
+        self.establish(config, generation, false).await.map(Some)
+    }
+
+    /// 手动连接优先于正在恢复的连接，验证失败保留先前可用的配置与点播授权。
+    pub async fn connect(&self, config: R2Config) -> Result<CloudConnection, String> {
         let generation = {
+            let _guard = self.commit.lock().await;
             let mut state = self.state.lock().await;
             state.generation += 1;
             state.generation
         };
+        self.establish(config, generation, true).await
+    }
+
+    /// 使用完整目录验证凭据。仅手动连接写入系统凭据库，恢复时避免反复修改钥匙串访问权限。
+    async fn establish(
+        &self,
+        mut config: R2Config,
+        generation: u64,
+        save: bool,
+    ) -> Result<CloudConnection, String> {
         let status = config.validate()?;
         #[cfg(not(any(test, debug_assertions)))]
         let client = R2Client::new(&config)?;
@@ -190,6 +238,11 @@ impl R2Drive {
             Some(port) => R2Client::with_endpoint(&config, &format!("http://127.0.0.1:{port}"))?,
             None => R2Client::new(&config)?,
         };
+        let pending = self
+            .vault
+            .clone()
+            .filter(|_| save)
+            .map(|vault| (vault, vault::encode(&config)));
         drop(config);
         let id = nonce()?;
         let catalog = Catalog::load(&status, &id, &client, None).await?;
@@ -201,10 +254,21 @@ impl R2Drive {
         } else {
             false
         };
-        let mut state = self.state.lock().await;
-        if generation != state.generation {
+        // 校验期间允许切换账户或断开。提交时串行核对世代、保存和替换，防止旧结果覆盖新凭据。
+        let _guard = self.commit.lock().await;
+        let state = self.state.lock().await;
+        // 手动连接也可能早于恢复请求开始、先于它完成，此时两者世代相同，不能再覆盖已生效的连接。
+        if generation != state.generation || (!save && state.session.is_some()) {
             return Err("本次云盘连接已取消".into());
         }
+        drop(state);
+        if let Some((vault, data)) = pending {
+            tokio::task::spawn_blocking(move || vault.write(&data))
+                .await
+                .map_err(|_| "保存 R2 连接中断")?
+                .map_err(|_| "无法保存 R2 连接，请检查系统凭据库权限后重试")?;
+        }
+        let mut state = self.state.lock().await;
         state.clear();
         state.session = Some(Arc::new(Session {
             client,
@@ -225,11 +289,19 @@ impl R2Drive {
         })
     }
 
-    /// 断开时连同在途的连接尝试一起失效。
-    pub async fn disconnect(&self) {
+    /// 明确断开才清除系统条目，正常退出不调用。删除失败时保留当前状态并告知用户重试。
+    pub async fn disconnect(&self) -> Result<(), String> {
+        let _guard = self.commit.lock().await;
+        self.state.lock().await.generation += 1;
+        if let Some(vault) = self.vault.clone() {
+            tokio::task::spawn_blocking(move || vault.remove())
+                .await
+                .map_err(|_| "清除 R2 连接中断")?
+                .map_err(|_| "无法清除已保存的 R2 连接，请检查系统凭据库权限后重试")?;
+        }
         let mut state = self.state.lock().await;
-        state.generation += 1;
         state.clear();
+        Ok(())
     }
 
     /// 只取消前台点播，后台上传和 R2 列表读取仍可继续。

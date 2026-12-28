@@ -24,7 +24,7 @@ export function isTauri(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 }
 
-/** 仅查询桌面端已验证的连接摘要，浏览器或未连接时返回空值。 */
+/** 查询或恢复桌面端已验证的连接，浏览器或未配置时返回空值，不返回密钥。 */
 export async function apiR2Status(): Promise<R2Status | null> {
   return isTauri() ? invoke<R2Status | null>('r2_status') : null
 }
@@ -34,13 +34,13 @@ function requireR2Desktop(): void {
   if (!isTauri()) throw new Error('请在桌面客户端使用 R2 云盘')
 }
 
-/** 验证新配置后替换内存连接，不保存密钥，也不向浏览器预览提供模拟连接。 */
+/** 交由桌面端验证并保存新配置，浏览器预览不会收到密钥。 */
 export async function apiConnectR2(config: R2Config): Promise<R2Status> {
   requireR2Desktop()
   return invoke<R2Status>('connect_r2', { config })
 }
 
-/** 断开连接并撤回点播授权。 */
+/** 清除系统凭据并撤回点播授权，清除失败时拒绝本次操作。 */
 export async function apiDisconnectR2(): Promise<void> {
   requireR2Desktop()
   await invoke('disconnect_r2')

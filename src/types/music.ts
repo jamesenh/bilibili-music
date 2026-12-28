@@ -48,11 +48,11 @@ export interface R2Status extends R2Location {
   autoCache?: boolean
 }
 
-/** 仅连接命令接收一次完整配置，禁止持久化或打印该对象。 */
+/** 仅连接命令接收一次完整配置，前端禁止保存和打印，系统凭据由 Rust 管理。 */
 export interface R2Config extends R2Location {
   /** 限定到目标桶的 S3 访问密钥标识。 */
   accessKeyId: string
-  /** 仅由桌面端在本次连接中用于请求签名。 */
+  /** 仅由桌面端保管并用于 R2 请求签名。 */
   secretAccessKey: string
 }
 

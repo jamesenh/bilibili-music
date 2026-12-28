@@ -54,7 +54,7 @@ pub fn run() {
     app.run(|_, _| {});
 }
 
-/// 使用默认系统浏览器和正式接口组装桌面客户端。
+/// 使用默认系统浏览器、正式接口和当前用户的系统凭据库组装桌面客户端。
 pub fn desktop(
     builder: tauri::Builder<tauri::Wry>,
     client: BiliClient,
@@ -62,17 +62,18 @@ pub fn desktop(
     db: LibraryDb,
 ) -> tauri::Builder<tauri::Wry> {
     let api = BiliApi::new(client.clone());
-    desktop_with_services(
+    assemble_desktop(
         builder,
         client,
         cache,
         db,
         api,
         system_browser::open_bilibili,
+        true,
     )
 }
 
-/// 组装桌面命令和音频、封面授权，测试可注入回环接口和浏览器替身，避免访问真实账号。
+/// 注入回环接口和浏览器替身的桌面测试入口，禁用真实 R2 凭据读写。
 ///
 /// # Panics
 /// 无法从曲库恢复下载队列时终止启动。
@@ -83,6 +84,19 @@ pub fn desktop_with_services(
     db: LibraryDb,
     api: BiliApi,
     open_browser: fn() -> Result<(), String>,
+) -> tauri::Builder<tauri::Wry> {
+    assemble_desktop(builder, client, cache, db, api, open_browser, false)
+}
+
+/// 组装共用桌面服务。仅正式入口允许访问系统凭据库，不能由 WebView 自行选择。
+fn assemble_desktop(
+    builder: tauri::Builder<tauri::Wry>,
+    client: BiliClient,
+    cache: AudioCache,
+    db: LibraryDb,
+    api: BiliApi,
+    open_browser: fn() -> Result<(), String>,
+    persist_r2: bool,
 ) -> tauri::Builder<tauri::Wry> {
     let config = config::Config::new(db.path().with_file_name("config.json"));
     let db = db.with_history_limit(config.history_limit());
@@ -108,6 +122,11 @@ pub fn desktop_with_services(
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     let builder = builder.on_window_event(playback_tray::handle_window);
     let storage = r2::R2Drive::with_config(state.config.clone());
+    let storage = if persist_r2 {
+        storage.with_system_vault()
+    } else {
+        storage
+    };
     builder
         .manage(state)
         .manage(storage)

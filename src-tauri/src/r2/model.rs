@@ -9,7 +9,7 @@ use crate::models::{cache_file_name, is_plain_file_name, CachedTrackItem};
 /// 单次上传限制为 512 MiB，避免异常文件长期占用串行上传队列。
 const MAX_UPLOAD: u64 = 512 * 1024 * 1024;
 
-/// 只允许从连接命令读入凭据，避免派生 Debug 或 Serialize 使其进入日志、响应。
+/// 仅由连接命令或本机凭据库提供完整配置，不派生 Debug 或 Serialize，防止进入日志或响应。
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct R2Config {
@@ -19,7 +19,7 @@ pub struct R2Config {
     pub bucket: String,
     /// 可选的目录前缀，非空时会补齐末尾斜线。
     pub prefix: String,
-    /// 仅在内存中使用的访问密钥标识。
+    /// 访问密钥标识，随密钥一起存入系统凭据库。
     pub access_key_id: String,
     /// 仅供桌面端计算签名的密钥。
     pub secret_access_key: String,

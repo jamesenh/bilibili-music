@@ -290,13 +290,13 @@ pub async fn cancel_resolve_audio(
     Ok(())
 }
 
-/// 返回云存储连接摘要和本机针对该目录的选择，未连接时为空。
+/// 优先返回当前连接，首次查询时从系统凭据库恢复并验证，仅回传公开摘要。
 #[tauri::command]
 pub async fn r2_status(drive: State<'_, R2Drive>) -> Result<Option<CloudConnection>, String> {
-    Ok(drive.status().await)
+    drive.restore().await
 }
 
-/// 校验目标目录和凭据，读取自动缓存授权，成功后才替换内存连接。
+/// 校验目标目录和凭据，保存成功后才替换连接。
 #[tauri::command]
 pub async fn connect_r2(
     drive: State<'_, R2Drive>,
@@ -315,11 +315,10 @@ pub async fn set_cloud_auto_cache(
     drive.set_auto_cache(&connection_id, enabled).await
 }
 
-/// 撤销当前云盘的凭据和本地播放授权，不删除远端对象。
+/// 清除本机保存的 R2 凭据并撤销播放授权，不删除远端对象。删除失败返回中文提示。
 #[tauri::command]
 pub async fn disconnect_r2(drive: State<'_, R2Drive>) -> Result<(), String> {
-    drive.disconnect().await;
-    Ok(())
+    drive.disconnect().await
 }
 
 /// 读取所有分页中的有效音频，并更新可点播的对象清单。

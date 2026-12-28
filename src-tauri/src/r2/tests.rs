@@ -85,7 +85,7 @@ async fn failed_switch_retains_authorization_and_disconnect_revokes_it() {
             .status(),
         404
     );
-    drive.disconnect().await;
+    drive.disconnect().await.unwrap();
     assert_eq!(drive.serve(request("bytes=0-")).await.status(), 404);
     assert!(drive.status().await.is_none());
     assert!(drive.resolve(&songs[0].id).await.is_err());
@@ -110,7 +110,7 @@ async fn late_connection_cannot_restore_disconnected_bucket() {
         .unwrap();
     let mut buffer = [0; 4096];
     assert!(socket.read(&mut buffer).await.unwrap() > 0);
-    drive.disconnect().await;
+    drive.disconnect().await.unwrap();
     socket.write_all(listing().as_bytes()).await.unwrap();
     assert!(task.await.unwrap().is_err());
     assert!(drive.status().await.is_none());
@@ -137,7 +137,7 @@ async fn opt_in_belongs_to_one_device_and_destination() {
         .set_auto_cache(&initial.connection_id, true)
         .await
         .unwrap();
-    first.disconnect().await;
+    first.disconnect().await.unwrap();
     let mut other = config();
     other.prefix = "其他".to_owned();
     assert!(!second.connect(other).await.unwrap().auto_cache);
@@ -193,7 +193,7 @@ async fn repair_only_matching_audio_and_reload_without_local_library() {
         drive.append_upload(&id, 0, bytes).await.unwrap();
         assert_eq!(drive.finish_upload(&id).await.unwrap(), bytes == b"ABCDEF");
     }
-    drive.disconnect().await;
+    drive.disconnect().await.unwrap();
     let sent = requests.await.unwrap();
     assert_eq!(sent.len(), 6);
     assert!(sent[5].contains(".mp3.bilimusic.json "));
@@ -375,4 +375,121 @@ async fn uploads_only_indexed_cache_files_and_distinguishes_pages() {
     assert!(upload("indexed.m4a").await.is_err());
     drop(db);
     fs::remove_dir_all(root).await.unwrap();
+}
+
+/// 独立的凭据库替身，跨两个驱动实例保留记录，不访问系统钥匙串。
+#[derive(Default)]
+struct TestVault {
+    /// 单条完整的已验证配置。
+    value: std::sync::Mutex<Option<Vec<u8>>>,
+    /// 模拟系统拒绝写入或删除。
+    locked: std::sync::atomic::AtomicBool,
+}
+
+impl super::vault::Vault for TestVault {
+    /// 只在测试驱动之间复制数据。
+    fn read(&self) -> Result<Option<Vec<u8>>, super::vault::VaultError> {
+        Ok(self.value.lock().unwrap().clone())
+    }
+
+    /// 写入失败保持旧值。
+    fn write(&self, data: &[u8]) -> Result<(), super::vault::VaultError> {
+        if self.locked.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(super::vault::VaultError);
+        }
+        *self.value.lock().unwrap() = Some(data.to_vec());
+        Ok(())
+    }
+
+    /// 清除失败保持旧值。
+    fn remove(&self) -> Result<(), super::vault::VaultError> {
+        if self.locked.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(super::vault::VaultError);
+        }
+        self.value.lock().unwrap().take();
+        Ok(())
+    }
+}
+
+/// 模拟退出后重启，恢复使用全新授权，失败的连接和存储操作不能破坏上次成功的配置。
+#[tokio::test]
+async fn restores_only_verified_r2_connection_and_forgets_on_disconnect() {
+    use std::sync::atomic::Ordering;
+    let vault = Arc::new(TestVault::default());
+    let root = std::env::temp_dir().join(format!("bili-vault-{}", nonce().unwrap()));
+    fs::create_dir(&root).await.unwrap();
+    let path = root.join("config.json");
+    let (port, requests) = serve(vec![
+        listing(),
+        reply("403 Forbidden", "", ""),
+        listing(),
+        reply("403 Forbidden", "", ""),
+        listing(),
+    ])
+    .await;
+    let restart = || {
+        let mut drive = R2Drive::with_config(Arc::new(crate::config::Config::new(path.clone())));
+        drive.vault = Some(vault.clone());
+        drive.port.set(port).unwrap();
+        drive
+    };
+    let first = restart();
+    assert!(first.restore().await.unwrap().is_none());
+    let original = config();
+    let expected = super::vault::encode(&original);
+    let session = first.connect(original).await.unwrap();
+    first
+        .set_auto_cache(&session.connection_id, true)
+        .await
+        .unwrap();
+    let preferences: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).await.unwrap()).unwrap();
+    assert_eq!(preferences.as_object().unwrap().len(), 1);
+    assert!(preferences.get("cloud_auto_cache").is_some());
+    assert!(first.connect(config()).await.is_err());
+    vault.locked.store(true, Ordering::SeqCst);
+    assert!(first.connect(config()).await.is_err());
+    assert!(first.disconnect().await.is_err());
+    assert_eq!(
+        first.status().await.unwrap().connection_id,
+        session.connection_id
+    );
+    assert!(vault.value.lock().unwrap().as_ref() == Some(&expected));
+    drop(first);
+
+    let second = restart();
+    // 首次恢复鉴权失败不得清空凭据，重试与页面查询并发时只能验证一次。
+    assert!(second.restore().await.is_err());
+    assert!(second.status().await.is_none());
+    assert!(vault.value.lock().unwrap().as_ref() == Some(&expected));
+    let (a, b) = tokio::join!(second.restore(), second.restore());
+    let restored = a.unwrap().unwrap();
+    assert_eq!(restored.location.prefix, "目录/");
+    assert_eq!(restored.location.bucket, "music");
+    assert!(restored.auto_cache);
+    assert_ne!(restored.connection_id, session.connection_id);
+    assert_eq!(restored.connection_id, b.unwrap().unwrap().connection_id);
+    assert_eq!(second.list().await.unwrap().len(), 1);
+    assert_eq!(requests.await.unwrap().len(), 5);
+    vault.locked.store(false, Ordering::SeqCst);
+    second.disconnect().await.unwrap();
+    assert!(restart().restore().await.unwrap().is_none());
+    fs::remove_dir_all(root).await.unwrap();
+}
+
+/// 格式损坏的系统条目只能返回固定错误，用户可以直接清除，无需先连上云盘。
+#[tokio::test]
+async fn malformed_saved_record_can_be_forgotten() {
+    let vault = Arc::new(TestVault::default());
+    *vault.value.lock().unwrap() = Some(vec![0xff]);
+    let drive = R2Drive {
+        vault: Some(vault),
+        ..Default::default()
+    };
+    assert!(drive
+        .restore()
+        .await
+        .is_err_and(|e| e.starts_with("无法读取已保存的 R2 连接")));
+    drive.disconnect().await.unwrap();
+    assert!(drive.restore().await.unwrap().is_none());
 }

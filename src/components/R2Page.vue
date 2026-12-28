@@ -112,9 +112,9 @@ function play(index: number): void {
         :disabled="drive.changing || drive.loading" @click="drive.open(true)">
         <RefreshCw :class="{ 'animate-spin': drive.loading }" />刷新
       </button>
-      <button v-if="drive.status" id="r2-disconnect" class="quiet" :disabled="!drive.canDisconnect"
-        title="断开后清除本次连接和队列中的云盘歌曲" @click="drive.change(null)">
-        <Unplug />断开连接
+      <button v-if="drive.status || drive.restoreFailed" id="r2-disconnect" class="quiet" :disabled="!drive.canDisconnect"
+        title="清除本机保存的 R2 连接和队列中的云盘歌曲，保留云端文件" @click="drive.change(null)">
+        <Unplug />{{ drive.status ? '断开并忘记' : '清除已保存的连接' }}
       </button>
     </header>
 
@@ -144,7 +144,7 @@ function play(index: number): void {
             <Loader2 v-if="drive.changing || drive.loading" class="animate-spin" /><Cloud v-else />
             {{ drive.changing ? '正在连接…' : drive.loading ? '正在读取…' : '连接云盘' }}
           </button>
-          <p class="privacy"><LockKeyhole />密钥仅保存在内存中，断开或退出后清除。</p>
+          <p v-if="drive.desktop" class="privacy"><LockKeyhole />连接成功后，密钥存入系统凭据库。重启自动连接，断开时清除。</p>
         </div>
       </fieldset>
     </form>

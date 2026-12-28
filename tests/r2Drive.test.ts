@@ -366,3 +366,49 @@ it('迟到的状态查询不能覆盖刚保存的开关，保存失败仍保留�
   assert.equal(drive.error, '无法保存')
   assert.equal(drive.status?.autoCache, true)
 })
+
+it('重启无法恢复时允许忘记云盘，系统拒绝删除时保留重试入口', async () => {
+  let saved = true
+  let denied = true
+  const { drive, clears } = setup(async cmd => {
+    if (cmd === 'r2_status' && saved) throw 'R2 鉴权失败'
+    if (cmd === 'disconnect_r2') {
+      if (denied) throw '无法清除连接'
+      saved = false
+    }
+    return null
+  })
+  await drive.restore()
+  await drive.open(true)
+  assert.equal(drive.status, null)
+  assert.equal(drive.restoreFailed, true)
+  assert.equal(drive.canDisconnect, true)
+  await drive.change(null)
+  assert.equal(drive.error, '无法清除连接')
+  assert.equal(drive.canDisconnect, true)
+  assert.equal(clears(), 0)
+  denied = false
+  await drive.change(null)
+  assert.equal(drive.restoreFailed, false)
+  assert.equal(drive.canDisconnect, false)
+  assert.equal(drive.error, '')
+  assert.equal(clears(), 1)
+})
+
+it('启动恢复期间进入再离开云盘共用一次查询，离开后仍恢复自动缓存授权', async () => {
+  const pending = Promise.withResolvers<R2Status>()
+  const calls: string[] = []
+  const { drive } = setup(async cmd => {
+    calls.push(cmd)
+    if (cmd === 'r2_status') return pending.promise
+    return true
+  })
+  const startup = drive.restore()
+  const opening = drive.open(true)
+  await drive.open(false)
+  pending.resolve({ ...status, connectionId: 'renewed', autoCache: true })
+  await Promise.all([startup, opening])
+  assert.deepEqual(drive.tracks, [])
+  await drive.enqueuePlayed(cache[0])
+  assert.deepEqual(calls, ['r2_status', 'upload_r2_cached'])
+})

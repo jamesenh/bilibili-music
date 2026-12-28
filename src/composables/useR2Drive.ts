@@ -31,6 +31,8 @@ export function useR2Drive(clearTracks: () => void) {
   const tracks = shallowRef<R2Track[]>([])
   /** 读操作与连接变更分开标记，避免页面切换解锁正在校验的表单。 */
   const loading = ref(false)
+  /** 已保存的连接无法恢复时，仍可清除凭据或刷新重试。 */
+  const restoreFailed = ref(false)
   /** 连接与断开互斥，写入期间不能开始新的上传。 */
   const changing = ref(false)
   /** 等待桌面端确认开关时禁止并发修改，手动上传仍可继续。 */
@@ -43,16 +45,20 @@ export function useR2Drive(clearTracks: () => void) {
   let generation = 0
   /** 后台批次结束时仅在当前页面刷新，避免离开后重新占用列表。 */
   let visible = false
+  /** 启动恢复属于整个应用，切页只取消列表展示。手动更改连接时才丢弃未完成的恢复。 */
+  let startup: Promise<R2Status | null> | undefined
 
-  /** WebView 重载时仅恢复内存连接摘要，使云存储页未打开时也能遵循已有设置。 */
+  /** 启动时让桌面端恢复已验证的连接，界面只接收公开摘要，未打开云盘也可沿用自动缓存偏好。 */
   async function restore(): Promise<void> {
     if (!desktop || status.value || changing.value) return
-    const request = generation
+    const request = startup ??= apiR2Status()
     try {
-      const current = await apiR2Status()
-      if (request === generation && !status.value) status.value = current
+      const current = await request
+      if (request === startup && !status.value) status.value = current
     } catch {
       // 查询失败保持自动缓存关闭，进入云存储页时再展示实际读取结果。
+    } finally {
+      if (request === startup) startup = undefined
     }
   }
 
@@ -69,8 +75,9 @@ export function useR2Drive(clearTracks: () => void) {
     loading.value = true
     const revision = settingRevision
     try {
-      const current = await apiR2Status()
+      const current = await (startup ?? apiR2Status())
       if (request !== generation) return
+      restoreFailed.value = false
       if (status.value && (!current || current.connectionId !== status.value.connectionId)) {
         // 桌面连接已变化，旧桶的排队项和播放授权都不能跟随到新桶。
         clearTracks()
@@ -85,17 +92,21 @@ export function useR2Drive(clearTracks: () => void) {
       const result = current ? await apiListR2Tracks() : []
       if (request === generation) tracks.value = result
     } catch (cause) {
-      if (request === generation) error.value = typeof cause === 'string' ? cause : '读取云盘失败，请刷新重试'
+      if (request === generation) {
+        restoreFailed.value = !status.value
+        error.value = typeof cause === 'string' ? cause : '读取云盘失败，请刷新重试'
+      }
     } finally {
       if (request === generation) loading.value = false
     }
   }
 
-  /** 只在用户点击连接或断开时更新全局状态，失败时保持原来的云盘和播放队列。 */
+  /** 手动连接会保存配置，断开或清除时删除凭据。失败时保持原来的云盘和播放队列。 */
   async function change(config: R2Config | null): Promise<void> {
     if (!visible || !desktop || changing.value || savingAuto.value ||
       (config ? loading.value || uploading.value : !canDisconnect.value)) return
     const request = ++generation
+    startup = undefined
     changing.value = true
     loading.value = false
     error.value = ''
@@ -105,6 +116,7 @@ export function useR2Drive(clearTracks: () => void) {
         await apiDisconnectR2()
         status.value = null
       }
+      restoreFailed.value = false
       clearTracks()
       tracks.value = []
       completed.clear()
@@ -143,8 +155,8 @@ export function useR2Drive(clearTracks: () => void) {
   /** 失败批次需要先选择重试或取消，禁止无提示覆盖。 */
   const canUpload = computed(() => desktop && !!status.value && !changing.value &&
     !manualCount.value && !stopping.value && !paused.value)
-  /** 断开会撤销自动任务，手动上传期间需先结束或取消当前批次。 */
-  const canDisconnect = computed(() => !!status.value && !changing.value && !savingAuto.value &&
+  /** 断开会撤销自动任务，恢复失败也能清理失效凭据。手动上传期间需先结束或取消当前批次。 */
+  const canDisconnect = computed(() => (!!status.value || restoreFailed.value) && !changing.value && !savingAuto.value &&
     !(uploading.value && manualCount.value))
 
   /** 清空已结束批次的统计与提示，避免显示上一个桶的上传记录。 */
@@ -292,7 +304,7 @@ export function useR2Drive(clearTracks: () => void) {
   }
 
   return reactive({
-    desktop, status, tracks, loading, changing, error, open, change, restore,
+    desktop, status, tracks, loading, changing, error, open, change, restore, restoreFailed,
     canDisconnect, savingAuto, setAutoCache, enqueuePlayed,
     uploaded, skipped, total, uploading, stopping, paused, canUpload, message, upload, resume, stop,
   })
