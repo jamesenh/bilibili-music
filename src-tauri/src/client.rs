@@ -157,6 +157,8 @@ impl BiliClient {
 
         let media_client = reqwest::Client::builder()
             .default_headers(media_headers)
+            // 仍跟随 CDN 跳转，只关闭来源头的自动改写，避免上一跳的签名地址替换固定的 B 站 Referer。
+            .referer(false)
             .cookie_store(false)
             .gzip(false)
             .connect_timeout(config.timeout)

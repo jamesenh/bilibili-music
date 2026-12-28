@@ -14,7 +14,7 @@ use super::{
     model::cache_name,
     nonce, R2Drive,
 };
-use crate::{db::LibraryDb, models::CachedTrackItem};
+use crate::{cache::audio_sample, db::LibraryDb, models::CachedTrackItem};
 
 /// 返回一首歌曲、一个错误前缀和一个非音频文件，只有第一项可点播。
 fn listing() -> String {
@@ -265,7 +265,7 @@ async fn file_chunks_cannot_cross_transfers_or_declared_length() {
     assert!(sent[2].contains(r#""title":"上传""#));
 }
 
-/// 未索引文件或越界路径不得上传，分 P 资料不应带有本机位置。
+/// 未索引文件、无效音频或越界路径不得上传，分 P 资料不应带有本机位置。
 #[tokio::test]
 async fn uploads_only_indexed_cache_files_and_distinguishes_pages() {
     let root = std::env::temp_dir().join(format!("bili-r2-{}", nonce().unwrap()));
@@ -284,7 +284,8 @@ async fn uploads_only_indexed_cache_files_and_distinguishes_pages() {
     drive.connect(config()).await.unwrap();
     let upload = |name: &str| drive.upload_cached(db.clone(), cache.clone(), name.to_owned(), None);
     let path = cache.join("indexed.m4a");
-    fs::write(&path, b"data").await.unwrap();
+    let audio = audio_sample(b"data");
+    fs::write(&path, &audio).await.unwrap();
     assert!(upload("indexed.m4a").await.is_err());
     assert!(upload("../indexed.m4a").await.is_err());
     let mut item = CachedTrackItem {
@@ -300,11 +301,15 @@ async fn uploads_only_indexed_cache_files_and_distinguishes_pages() {
         quality_id: 30280,
         codec: "mp4a.40.2".into(),
         bandwidth: 0,
-        size_bytes: 4,
+        size_bytes: audio.len() as i64,
         cached_at: 0,
         file_path: String::new(),
     };
     db.record_cache_index(&item).unwrap();
+    // 文件长度与索引相同仍须检查内容，防止旧版下载的网页流入云存储。
+    fs::write(&path, vec![b' '; audio.len()]).await.unwrap();
+    assert!(upload("indexed.m4a").await.is_err());
+    fs::write(&path, &audio).await.unwrap();
     let first = cache_name(&item);
     assert!(first.starts_with("同名_单曲 [bm-"));
     item.cid += 1;
@@ -315,6 +320,7 @@ async fn uploads_only_indexed_cache_files_and_distinguishes_pages() {
     assert!(upload("indexed.m4a").await.unwrap());
     let sent = requests.await.unwrap();
     assert!(sent[1].ends_with("data"));
+    assert_eq!(sent[1].split_once("\r\n\r\n").unwrap().1.as_bytes(), audio);
     assert!(sent[2].contains(".m4a.bilimusic.json "));
     assert!(sent[2].contains(r#""cid":1"#));
     assert!(!sent[2].contains("indexed.m4a"));
@@ -323,9 +329,10 @@ async fn uploads_only_indexed_cache_files_and_distinguishes_pages() {
     let json = sent[2].split_once("\r\n\r\n").unwrap().1;
     let xml = format!(
         r#"<ListBucketResult><IsTruncated>false</IsTruncated>
-        <Contents><Key>目录/{first}</Key><Size>4</Size><ETag>"audio"</ETag></Contents>
+        <Contents><Key>目录/{first}</Key><Size>{}</Size><ETag>"audio"</ETag></Contents>
         <Contents><Key>目录/{first}.bilimusic.json</Key><Size>{}</Size><ETag>"info"</ETag></Contents>
         </ListBucketResult>"#,
+        audio.len(),
         json.len()
     );
     let (port, reads) = serve(vec![
@@ -361,7 +368,8 @@ async fn uploads_only_indexed_cache_files_and_distinguishes_pages() {
         .unwrap();
     assert!(!auto().await.unwrap(), "另一台设备已存储的歌曲应跳过");
     assert_eq!(reads.await.unwrap().len(), 2);
-    fs::write(&path, b"changed").await.unwrap();
+    // 即使仍是有效音频，文件大小与登记值不一致时也不能上传。
+    fs::write(&path, audio_sample(b"changed")).await.unwrap();
     assert!(upload("indexed.m4a").await.is_err());
     fs::remove_file(&path).await.unwrap();
     assert!(upload("indexed.m4a").await.is_err());

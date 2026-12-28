@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{anyhow, Result};
 use rusqlite::{params, Connection};
 
+use crate::cache::open_audio;
 use crate::models::{
     is_plain_file_name, CachedTrackItem, DownloadTask, PlayHistoryItem, TaskAction, Video,
 };
@@ -677,7 +678,7 @@ impl LibraryDb {
         Ok(())
     }
 
-    /// 按 `(bvid, cid)` 在索引中反查已落盘且磁盘文件仍存在的最佳缓存记录。
+    /// 按 `(bvid, cid)` 在索引中反查音频结构有效的最佳缓存记录。
     ///
     /// 指定 `preferred_quality` 时优先精准匹配；未指定时按 `(bandwidth, quality_id)` 选最高档。
     ///
@@ -703,37 +704,21 @@ impl LibraryDb {
         })?;
 
         let mut candidates = Vec::new();
-        for r in rows {
-            if let Some(item) = r? {
-                let path = Path::new(&item.file_path);
-                if path
-                    .metadata()
-                    .map(|m| m.is_file() && m.len() > 0)
-                    .unwrap_or(false)
-                {
-                    candidates.push(item);
-                }
-            }
-        }
-
-        if let Some(qid) = preferred_quality {
-            if let Some(exact) = candidates
-                .iter()
-                .filter(|c| c.quality_id == qid)
-                .max_by(|a, b| a.bandwidth.cmp(&b.bandwidth))
-                .cloned()
+        for row in rows {
+            if let Some(item) =
+                row?.filter(|item| preferred_quality.is_none_or(|qid| item.quality_id == qid))
             {
-                return Ok(Some(exact));
+                candidates.push(item);
             }
-            return Ok(None);
         }
-
-        let best = candidates.into_iter().max_by(|a, b| {
-            a.bandwidth
-                .cmp(&b.bandwidth)
-                .then_with(|| a.quality_id.cmp(&b.quality_id))
-        });
-        Ok(best)
+        // 校验大文件时不占用曲库锁。只检查候选档位，最高档损坏时仍可在同一分 P 内回退。
+        drop(stmt);
+        drop(conn);
+        candidates.sort_by_key(|item| (item.bandwidth, item.quality_id));
+        Ok(candidates
+            .into_iter()
+            .rev()
+            .find(|item| open_audio(Path::new(&item.file_path)).is_some()))
     }
 
     /// 按写入倒序读取全部已缓存曲目，并结合当前缓存目录拼出完整 `file_path`。
@@ -1096,7 +1081,11 @@ mod tests {
             )
             .unwrap();
         }
-        std::fs::write(cache_dir.join("py001.m4a"), b"AUDIO").unwrap();
+        std::fs::write(
+            cache_dir.join("py001.m4a"),
+            crate::cache::audio_sample(&[0; 4016]),
+        )
+        .unwrap();
 
         let db = LibraryDb::open_at(db_path).unwrap();
         let cached = db.get_cached_tracks(&cache_dir).unwrap();

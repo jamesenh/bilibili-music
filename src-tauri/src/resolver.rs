@@ -129,7 +129,7 @@ impl AudioResolver {
             .ok_or_else(|| anyhow!("后台缓存任务意外中止"))
     }
 
-    /// 核心解析步骤：详情补齐 -> 缓存索引/盲查 -> playurl -> 选音质 -> 流式落盘 -> 写索引。
+    /// 补全详情后校验本地音频。缺失或损坏时重新获取该分 P 的音轨，通过下载校验后更新索引。
     async fn resolve_inner(
         &self,
         mut video: Video,
@@ -165,7 +165,7 @@ impl AudioResolver {
             return Err(anyhow!("该分P缺少有效 cid，无法解析音频"));
         }
 
-        if let Some(hit) = self.local_audio(&video, &page, preferred_quality) {
+        if let Some(hit) = self.local_audio(&video, &page, preferred_quality).await {
             return Ok(Some(hit));
         }
         // 点播指定档位时仍允许在线升级；请求失败才退回同一cid的其他本地档位。
@@ -174,27 +174,45 @@ impl AudioResolver {
             .fetch_audio(&video, &page, preferred_quality, cancel_ctx)
             .await;
         if playback && result.is_err() && preferred_quality.is_some() {
-            if let Some(hit) = self.local_audio(&video, &page, None) {
+            if let Some(hit) = self.local_audio(&video, &page, None).await {
                 return Ok(Some(hit));
             }
         }
         result
     }
 
-    /// 仅查索引与磁盘，未命中时返回None，供后台任务重算已完成的分P。
-    pub(crate) fn local_audio(
+    /// 在阻塞线程池核验指定分 P 的本地文件。只复制查询键，避免后台逐首检查时重复复制整张合集。
+    async fn check_local<T: Send + 'static>(
+        &self,
+        video: &Video,
+        page: &Page,
+        check: impl FnOnce(&AudioCache, &str, i64) -> Option<T> + Send + 'static,
+    ) -> Option<T> {
+        let cache = self.cache.clone();
+        let bvid = video.bvid.clone();
+        let cid = page.cid;
+        tokio::task::spawn_blocking(move || check(&cache, &bvid, cid))
+            .await
+            .ok()?
+    }
+
+    /// 仅返回校验通过的缓存，让点播和合集续传都能将无效文件当作缺失的分 P 处理。
+    pub(crate) async fn local_audio(
         &self,
         video: &Video,
         page: &Page,
         preferred_quality: Option<i32>,
     ) -> Option<ResolvedAudio> {
         // 2. 免请求快路径 A：查缓存索引（支持 Hi-Res/杜比等非常规档位精确命中）
-        if let Ok(Some(indexed)) = self.db.find_cached_track(
-            &video.bvid,
-            page.cid,
-            preferred_quality,
-            self.cache.get_cache_dir(),
-        ) {
+        let db = self.db.clone();
+        if let Some(indexed) = self
+            .check_local(video, page, move |cache, bvid, cid| {
+                db.find_cached_track(bvid, cid, preferred_quality, cache.get_cache_dir())
+                    .ok()
+                    .flatten()
+            })
+            .await
+        {
             return Some(ResolvedAudio {
                 local_path: indexed.file_path,
                 bvid: video.bvid.clone(),
@@ -211,9 +229,11 @@ impl AudioResolver {
         }
 
         // 3. 免请求快路径 B：索引缺失或已损坏时，按常见 (quality_id, codec) 组合盲查磁盘文件
-        if let Some((qid, codec, hit_path)) =
-            self.cache
-                .blind_lookup(&video.bvid, page.cid, preferred_quality)
+        if let Some((qid, codec, hit_path)) = self
+            .check_local(video, page, move |cache, bvid, cid| {
+                cache.blind_lookup(bvid, cid, preferred_quality)
+            })
+            .await
         {
             let bw = quality_fallback_bps(qid);
             self.remember_index(video, page, qid, &codec, bw, &hit_path);
@@ -231,7 +251,7 @@ impl AudioResolver {
         None
     }
 
-    /// 请求音轨与流式下载，已切歌返回None，接口或落盘失败返回错误。
+    /// 请求音轨并校验真实档位的缓存，必要时流式下载。已切歌返回空值，接口或落盘失败返回错误。
     async fn fetch_audio(
         &self,
         video: &Video,
@@ -259,9 +279,12 @@ impl AudioResolver {
             .clone();
 
         // 5. 拿到真实 codec 后再查一次磁盘缓存（避免指定档位降级后的目标已在本地时重复下载）
+        let codec = track.codecs.clone();
         if let Some(hit_path) = self
-            .cache
-            .lookup(&video.bvid, page.cid, track.id, &track.codecs)
+            .check_local(video, page, move |cache, bvid, cid| {
+                cache.lookup(bvid, cid, track.id, &codec)
+            })
+            .await
         {
             self.remember_index(
                 video,
@@ -404,7 +427,7 @@ mod tests {
 
     use super::AudioResolver;
     use crate::api::BiliApi;
-    use crate::cache::AudioCache;
+    use crate::cache::{audio_response, audio_sample, AudioCache};
     use crate::client::{BiliClient, ClientConfig};
     use crate::db::LibraryDb;
     use crate::models::{Page, Video};
@@ -477,13 +500,18 @@ mod tests {
                     })
                     .to_string()
                 } else if first_line.starts_with("GET /cdn/222.m4s ") {
-                    "FAKE_M4A_STREAM_CONTENT".to_string()
+                    socket
+                        .write_all(&audio_response(b"FAKE_M4A_STREAM_CONTENT"))
+                        .await
+                        .unwrap();
+                    socket.shutdown().await.unwrap();
+                    continue;
                 } else {
                     "{}".to_string()
                 };
 
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
                     body.len(),
                     body
                 );
@@ -563,7 +591,122 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// 仅有64K缓存时，默认192K离线请求失败仍可播放，且不得串到其他分P。
+    /// 索引中的 302 网页应触发重下。主地址再返回网页时改用备用地址，跳转后仍须保留 B 站来源头。
+    #[tokio::test]
+    async fn repairs_indexed_redirect_page_and_reuses_verified_backup() {
+        /// 复现旧版误存的重定向网页，响应体不带链接或凭据。
+        const PAGE: &[u8] = b"<html>\r\n<head><title>302 Found</title></head>\r\n<body>\r\n<center><h1>302 Found</h1></center>\r\n<hr><center>openresty</center>\r\n</body>\r\n</html>\r\n";
+        assert_eq!(PAGE.len(), 142);
+        let root = sandbox_dir("repair");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let client = BiliClient::with_store_and_config(
+            SessionStore::with_path(root.join("session.json")),
+            ClientConfig {
+                warmup_url: format!("{base}/warmup"),
+                min_request_interval: Duration::ZERO,
+                max_retries: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let api = BiliApi::with_base_url(client.clone(), base.clone());
+        let cache = AudioCache::with_dir(root.join("cache")).unwrap();
+        let db = LibraryDb::open_at(root.join("library.db")).unwrap();
+        let resolver = AudioResolver::new(client, api, cache.clone(), db.clone());
+        let video = Video {
+            bvid: "BVrepair".into(),
+            aid: 1,
+            title: "合集".into(),
+            pic: String::new(),
+            owner_name: String::new(),
+            owner_mid: 0,
+            duration: 60,
+            pages: vec![Page {
+                cid: 222,
+                page: 52,
+                part: "指定分 P".into(),
+                duration: 60,
+            }],
+        };
+        let path = cache.path_for(&video.bvid, 222, 30280, "mp4a.40.2");
+        std::fs::write(&path, PAGE).unwrap();
+        resolver.remember_index(&video, &video.pages[0], 30280, "mp4a.40.2", 192000, &path);
+        assert!(db
+            .find_cached_track(&video.bvid, 222, None, cache.get_cache_dir())
+            .unwrap()
+            .is_none());
+        let server = tokio::spawn(async move {
+            let tracks = serde_json::json!({"code":0,"data":{"dash":{"audio":[{
+                "id":30280, "codecs":"mp4a.40.2", "baseUrl":format!("{base}/primary"),
+                "backupUrl":[format!("{base}/backup")]
+            }]}}})
+            .to_string();
+            for (route, body) in [
+                ("/warmup", b"ok".as_slice()),
+                (
+                    "/x/player/playurl?bvid=BVrepair&cid=222&",
+                    tracks.as_bytes(),
+                ),
+                ("/primary", PAGE),
+                ("/backup", PAGE),
+                ("/media", b"repaired"),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 2048];
+                let n = socket.read(&mut buf).await.unwrap();
+                let request = String::from_utf8_lossy(&buf[..n]);
+                assert!(request.starts_with(&format!("GET {route}")));
+                if matches!(route, "/primary" | "/backup" | "/media") {
+                    let headers = request.to_ascii_lowercase();
+                    assert!(headers.contains("\r\nreferer: https://www.bilibili.com/\r\n"));
+                    assert!(!headers.contains("\r\norigin:"));
+                    assert!(!headers.contains("\r\ncookie:"));
+                }
+                if route == "/backup" {
+                    let header = format!("HTTP/1.1 302 Found\r\nLocation: /media\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", body.len());
+                    socket.write_all(header.as_bytes()).await.unwrap();
+                    socket.write_all(body).await.unwrap();
+                } else if route == "/media" {
+                    socket.write_all(&audio_response(body)).await.unwrap();
+                } else {
+                    // 主地址返回 200 和网页正文，即使缺少 Content-Type 也应回退。
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    socket.write_all(header.as_bytes()).await.unwrap();
+                    socket.write_all(body).await.unwrap();
+                }
+            }
+        });
+        let result = resolver
+            .resolve_for_playback(video.clone(), 0, Some(30280))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!result.from_cache);
+        assert_eq!(result.cid, 222);
+        assert_eq!(std::fs::read(&path).unwrap(), audio_sample(b"repaired"));
+        server.await.unwrap();
+        let rows = db.get_cached_tracks(cache.get_cache_dir()).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].cid, rows[0].page_index), (222, 52));
+        assert_eq!(rows[0].size_bytes, audio_sample(b"repaired").len() as i64);
+        assert_eq!(std::fs::read_dir(cache.get_cache_dir()).unwrap().count(), 1);
+        let replay = resolver
+            .resolve_for_playback(video, 0, Some(30280))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(replay.from_cache);
+        assert_eq!(replay.local_path, result.local_path);
+        drop(resolver);
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// 只有低档音频有效时，默认 192K 离线请求失败仍可播放，且不得串到其他分 P。
     #[tokio::test]
     async fn offline_falls_back_only_within_cid() {
         let root = sandbox_dir("offline");
@@ -605,7 +748,10 @@ mod tests {
             ],
         };
         let path = cache.path_for(&video.bvid, 2, 30216, "mp4a.40.2");
-        std::fs::write(&path, b"fixture").unwrap();
+        std::fs::write(&path, audio_sample(b"fixture")).unwrap();
+        let broken = cache.path_for(&video.bvid, 2, 30280, "mp4a.40.2");
+        std::fs::write(&broken, b"<html>302 Found</html>").unwrap();
+        resolver.remember_index(&video, &video.pages[1], 30280, "mp4a.40.2", 192000, &broken);
         let hit = resolver
             .resolve_for_playback(video.clone(), 1, Some(30280))
             .await
@@ -621,17 +767,20 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// 快速切歌时，旧任务必须被立即取消并返回Ok(None)，不得覆盖新任务且不残留.part文件。
+    /// 等到首曲的回环请求在途再切歌，旧任务必须返回空值，不得覆盖新任务或残留临时文件。
     #[tokio::test]
     async fn cancels_previous_task_on_fast_switch() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let received = started.clone();
 
         let server = tokio::spawn(async move {
             for _ in 0..5 {
                 let Ok((mut socket, _)) = listener.accept().await else {
                     break;
                 };
+                let received = received.clone();
                 tokio::spawn(async move {
                     let mut buf = [0u8; 2048];
                     let Ok(n) = socket.read(&mut buf).await else {
@@ -640,11 +789,13 @@ mod tests {
                     let req = String::from_utf8_lossy(&buf[..n]);
                     let first_line = req.lines().next().unwrap_or("");
                     if first_line.starts_with("GET /warmup ") {
+                        // 服务每条连接只处理一次请求，须明确告知客户端，避免复用正在关闭的预热连接。
                         let _ = socket
-                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                            .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok")
                             .await;
                     } else if first_line.contains("cid=1001") {
                         // 模拟第一首歌的慢响应
+                        received.notify_one();
                         tokio::time::sleep(Duration::from_millis(250)).await;
                         let body = serde_json::json!({
                             "code": 0,
@@ -652,7 +803,7 @@ mod tests {
                         })
                         .to_string();
                         let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
                             body.len(),
                             body
                         );
@@ -664,15 +815,13 @@ mod tests {
                         })
                         .to_string();
                         let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
                             body.len(),
                             body
                         );
                         let _ = socket.write_all(resp.as_bytes()).await;
                     } else if first_line.starts_with("GET /fast.m4s ") {
-                        let _ = socket
-                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nFAST")
-                            .await;
+                        let _ = socket.write_all(&audio_response(b"FAST")).await;
                     }
                     let _ = socket.shutdown().await;
                 });
@@ -731,8 +880,9 @@ mod tests {
         let slow_task =
             tokio::spawn(async move { r1_resolver.resolve_for_playback(v1, 0, Some(30280)).await });
 
-        // 给第一个任务一点启动时间后迅速切到第二首
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .expect("首曲必须已开始请求音轨");
         let fast_res = resolver
             .resolve_for_playback(v2, 0, Some(30280))
             .await
@@ -742,6 +892,11 @@ mod tests {
 
         let slow_res = slow_task.await.unwrap().unwrap();
         assert!(slow_res.is_none(), "旧播放任务应被取消并返回 None");
+        assert_eq!(
+            std::fs::read(&fast_res.local_path).unwrap(),
+            audio_sample(b"FAST")
+        );
+        assert_eq!(std::fs::read_dir(root.join("cache")).unwrap().count(), 1);
 
         server.abort();
         let _ = std::fs::remove_dir_all(&root);

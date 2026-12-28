@@ -13,6 +13,7 @@ use tokio::{
 
 use super::{model::cache_name, nonce, R2Drive, Session};
 use crate::{
+    cache::open_audio,
     cloud_library::{SongInfo, COVER_SUFFIX, INFO_SUFFIX},
     cloud_media::{self, cover_mime},
     db::LibraryDb,
@@ -138,7 +139,7 @@ impl Session {
     }
 }
 
-/// 同时核对曲库元数据与缓存文件，拒绝指向目录外的符号链接及失效索引。
+/// 同时核对曲库元数据与音频结构，拒绝越界路径和失效缓存，防止旧版错误页被上传到云盘。
 async fn cached_source(
     db: LibraryDb,
     root: PathBuf,
@@ -167,7 +168,11 @@ async fn cached_source(
     {
         return Err(INVALID_CACHE.into());
     }
-    let file = File::open(path).await.map_err(|_| INVALID_CACHE)?;
+    let validated = tokio::task::spawn_blocking(move || open_audio(&path))
+        .await
+        .map_err(|_| INVALID_CACHE)?
+        .ok_or("本地缓存无效，请先播放该曲目以重新下载")?;
+    let file = File::from_std(validated);
     let size = file.metadata().await.map_err(|_| INVALID_CACHE)?.len();
     if size == 0 || (item.size_bytes > 0 && size != item.size_bytes as u64) {
         return Err(INVALID_CACHE.into());

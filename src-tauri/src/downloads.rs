@@ -169,7 +169,7 @@ impl Worker {
     }
 }
 
-/// 重建进度时检查每个分P的实际文件，已有任意音质即跳过。接口、写盘或记账失败时中止整批。
+/// 重建进度时仅跳过至少有一档有效缓存的分 P，损坏的分 P 重新下载。接口、写盘或记账失败时中止整批。
 async fn download(
     db: &LibraryDb,
     api: &BiliApi,
@@ -187,7 +187,7 @@ async fn download(
     task.bytes_done = 0;
     let mut missing = Vec::new();
     for (i, page) in video.pages.iter().enumerate() {
-        if let Some(hit) = resolver.local_audio(&video, page, None) {
+        if let Some(hit) = resolver.local_audio(&video, page, None).await {
             task.done_pages += 1;
             task.bytes_done += std::fs::metadata(hit.local_path)?.len();
         } else {
@@ -212,7 +212,7 @@ mod tests {
     //! 仅使用回环服务与可注入的独立目录，验证暂停、恢复、失败隔离与磁盘对账。
     use super::*;
     use crate::{
-        cache::AudioCache,
+        cache::{audio_response, audio_sample, AudioCache},
         client::{BiliClient, ClientConfig},
         session::SessionStore,
     };
@@ -284,7 +284,7 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    /// 下载到一半暂停必须丢弃半截文件，继续时跳过第一P，移除完成记录不删音频。
+    /// 仅跳过有效的第一 P，第二 P 的错误页须重下。暂停丢弃临时文件，继续后移除记录不删音频。
     #[tokio::test]
     async fn pause_in_flight_resume_only_missing_pages() {
         let root = std::env::temp_dir().join(format!("bili_tasks_http_{}", std::process::id()));
@@ -304,7 +304,9 @@ mod tests {
         let cache = AudioCache::with_dir(root.join("cache")).unwrap();
         let db = LibraryDb::open_at(root.join("library.db")).unwrap();
         let first = cache.path_for("BVdemo", 101, 30216, "mp4a.40.2");
-        fs::write(&first, b"first").unwrap();
+        let second = cache.path_for("BVdemo", 102, 30280, "mp4a.40.2");
+        fs::write(&first, audio_sample(b"first")).unwrap();
+        fs::write(&second, b"<html>302 Found</html>").unwrap();
         let resolver = AudioResolver::new(client, api.clone(), cache.clone(), db.clone());
         let (queue, worker) = Downloads::new(db.clone(), api, resolver).unwrap();
         let runner = tokio::spawn(worker.run());
@@ -337,7 +339,9 @@ mod tests {
                         held = Some(socket);
                         continue;
                     }
-                    "second".to_owned()
+                    socket.write_all(&audio_response(b"second")).await.unwrap();
+                    drop(held);
+                    break;
                 };
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
@@ -345,10 +349,6 @@ mod tests {
                     body
                 );
                 socket.write_all(response.as_bytes()).await.unwrap();
-                if streams == 2 {
-                    drop(held);
-                    break;
-                }
             }
         });
         queue.add(sample("BVdemo"), Some(30280)).await.unwrap();
@@ -379,7 +379,10 @@ mod tests {
         wait_for(&db, "done").await;
         server.await.unwrap();
         let t = &db.downloads().unwrap()[0];
-        assert_eq!((t.done_pages, t.bytes_done), (2, 11));
+        // 两个 80 字节容器头也计入落盘大小，原有的 11 字节正文必须完整保留。
+        assert_eq!((t.done_pages, t.bytes_done), (2, 2 * 80 + 11));
+        assert_eq!(fs::read(&first).unwrap(), audio_sample(b"first"));
+        assert_eq!(fs::read(&second).unwrap(), audio_sample(b"second"));
         queue.control(TaskAction::ClearDone, None).await.unwrap();
         assert!(db.downloads().unwrap().is_empty());
         assert_eq!(cache.list_audio_file_names().len(), 2);
